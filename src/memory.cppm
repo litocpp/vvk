@@ -4,12 +4,14 @@ export import :ffi.vulkan;
 import :dispatch;
 
 using namespace rstd::prelude;
+using rstd::sync::atomic::Atomic;
+using rstd::sync::atomic::Ordering;
 
 export namespace vvk
 {
 
-/// All handles from one allocator require external synchronization. The device and
-/// metadata allocator must outlive the allocator, resources, allocations and mappings.
+/// Allocator handles require external synchronization unless specified otherwise.
+/// The device and metadata allocator must outlive the allocator and its handles.
 struct MemoryDispatch {
     PFN_vkGetPhysicalDeviceProperties        properties {};
     PFN_vkGetPhysicalDeviceMemoryProperties2 memory_properties {};
@@ -215,6 +217,11 @@ struct MemoryHeapBudget {
 struct MemoryBudgetSnapshot {
     MemoryHeapBudget heaps[VK_MAX_MEMORY_HEAPS] {};
     rstd::uint32_t   heap_count {};
+};
+struct DeviceLocalMemoryUsage {
+    VkDeviceSize         usage_bytes {};
+    Option<VkDeviceSize> budget_bytes;
+    MemoryBudgetSource   source { MemoryBudgetSource::AllocatorEstimate };
 };
 
 class MemoryAllocator;
@@ -423,6 +430,7 @@ struct MemoryState {
     MemoryBlockSet                   defaults;
     VkPhysicalDeviceProperties       properties {};
     VkPhysicalDeviceMemoryProperties memory {};
+    Atomic<VkDeviceSize>             device_local_block_bytes;
     // Non-owning registry across all block sets for device limits and heap accounting.
     alloc::vec::Vec<MemoryBlock*, MemoryMetadata> blocks;
     VkDeviceSize                                  max_allocation_size { ~VkDeviceSize(0) };
@@ -433,6 +441,16 @@ struct MemoryState {
           defaults(this, metadata),
           blocks(alloc::vec::Vec<MemoryBlock*, MemoryMetadata>::new_in(metadata)) {}
 };
+auto QueryDriverBudget(const MemoryState& state) -> VkPhysicalDeviceMemoryBudgetPropertiesEXT {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
+    };
+    VkPhysicalDeviceMemoryProperties2 properties {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget
+    };
+    state.info.dispatch.memory_properties(state.info.physical_device, &properties);
+    return budget;
+}
 struct MemoryRegion {
     MemoryState*           owner;
     MemoryBlock*           block;
@@ -471,6 +489,9 @@ void DestroyMemoryBlock(MemoryState* owner, MemoryBlock* block) {
     set->stats.block_bytes -= block->size;
     if (block->mapped) owner->info.dispatch.unmap(owner->info.device, block->memory);
     owner->info.dispatch.free(owner->info.device, block->memory, nullptr);
+    const auto heap = owner->memory.memoryTypes[block->type].heapIndex;
+    if (owner->memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        owner->device_local_block_bytes.fetch_sub(block->size, Ordering::Relaxed);
     DeleteMemoryObject(owner->metadata, block);
 }
 void DropMemoryState(MemoryState* owner) {
@@ -897,6 +918,9 @@ public:
         -> Result<AllocatedImage, MemoryError>;
     auto create_pool(MemoryPoolCreateInfo info) const -> Result<MemoryPool, MemoryError>;
     auto budget() const -> MemoryBudgetSnapshot;
+    // Safe to query during allocations while the allocator and device remain alive.
+    // Uses one source for all device-local heaps. The fallback counts this allocator's blocks.
+    auto device_local_memory_usage() const -> Option<DeviceLocalMemoryUsage>;
     void trim() const {
         if (! state_) return;
         for (usize i {}; i < state_->blocks.len();) {
@@ -999,13 +1023,7 @@ auto MemoryAllocator::budget() const -> MemoryBudgetSnapshot {
     for (rstd::uint32_t i = 0; i < result.heap_count; ++i)
         result.heaps[i].usage = result.heaps[i].block_bytes;
     if (state_->info.memory_budget_enabled) {
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT driver {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
-        };
-        VkPhysicalDeviceMemoryProperties2 properties {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &driver
-        };
-        state_->info.dispatch.memory_properties(state_->info.physical_device, &properties);
+        const auto driver = QueryDriverBudget(*state_);
         for (rstd::uint32_t i = 0; i < result.heap_count; ++i)
             if (driver.heapBudget[i] != 0) {
                 auto& heap = result.heaps[i];
@@ -1016,6 +1034,29 @@ auto MemoryAllocator::budget() const -> MemoryBudgetSnapshot {
             }
     }
     return result;
+}
+
+auto MemoryAllocator::device_local_memory_usage() const -> Option<DeviceLocalMemoryUsage> {
+    if (! state_) return None();
+    const auto&  memory                = state_->memory;
+    const auto   driver                = state_->info.memory_budget_enabled
+                                             ? QueryDriverBudget(*state_)
+                                             : VkPhysicalDeviceMemoryBudgetPropertiesEXT {};
+    bool         has_local_heap        = false;
+    bool         all_budgets_available = true;
+    VkDeviceSize usage {}, budget {};
+    for (rstd::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        if (! (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        has_local_heap = true;
+        all_budgets_available &= driver.heapBudget[i] != 0;
+        usage += driver.heapUsage[i];
+        budget += driver.heapBudget[i];
+    }
+    if (! has_local_heap) return None();
+    if (all_budgets_available)
+        return Some(DeviceLocalMemoryUsage { usage, Some(budget), MemoryBudgetSource::Driver });
+    return Some(
+        DeviceLocalMemoryUsage { state_->device_local_block_bytes.load(Ordering::Relaxed) });
 }
 
 auto MemoryAllocator::create_block(VkDeviceSize bytes, rstd::uint32_t type, MemoryClass cls,
@@ -1077,6 +1118,8 @@ auto MemoryAllocator::create_block(VkDeviceSize bytes, rstd::uint32_t type, Memo
     set_->blocks.push(rstd::move(block));
     ++set_->stats.block_count;
     set_->stats.block_bytes += bytes;
+    if (state_->memory.memoryHeaps[heap_index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        state_->device_local_block_bytes.fetch_add(bytes, Ordering::Relaxed);
     return Ok(block);
 }
 

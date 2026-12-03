@@ -33,6 +33,10 @@ struct FakeMemory {
         prefer_dedicated {}, reject_device {};
     bool         driver_budget {}, device_lost {};
     VkDeviceSize budget { 8192 };
+    VkDeviceSize second_local_budget {};
+    VkDeviceSize second_local_usage {};
+    VkDeviceSize host_budget {};
+    VkDeviceSize host_usage {};
     VkDeviceSize heap_size { 1024 * 1024 }, max_allocation_size { 8192 }, max_success_size { 8192 };
     VkDeviceSize driver_usage { 256 }, atom { 64 }, requirement_size {};
     unsigned     max_allocations { 128 }, budget_queries {};
@@ -88,6 +92,10 @@ VKAPI_ATTR void VKAPI_CALL MemoryProperties(VkPhysicalDevice,
         auto* b          = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(p->pNext);
         b->heapBudget[0] = fake->driver_budget ? fake->budget : 0;
         b->heapUsage[0]  = fake->driver_usage;
+        b->heapBudget[1] = fake->host_budget;
+        b->heapUsage[1]  = fake->host_usage;
+        b->heapBudget[2] = fake->second_local_budget;
+        b->heapUsage[2]  = fake->second_local_usage;
     }
 }
 VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkMemoryAllocateInfo*         info,
@@ -445,6 +453,51 @@ TEST(Memory, BudgetFallbackAndMemoryTypeFallback) {
     buffer.reset();
     allocator.trim();
     EXPECT_EQ(allocator.budget().heaps[0].block_count, 0u);
+}
+TEST(Memory, DeviceLocalUsageKeepsDriverAndAllocatorSourcesSeparate) {
+    FakeMemory context;
+    fake                             = &context;
+    context.topology.memoryHeapCount = 3;
+    context.topology.memoryHeaps[0]  = { context.heap_size, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    context.topology.memoryHeaps[1]  = { context.heap_size, 0 };
+    context.topology.memoryHeaps[2]  = { context.heap_size, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    context.topology.memoryTypeCount = 2;
+    context.topology.memoryTypes[0]  = { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 1 };
+    context.topology.memoryTypes[1]  = { VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0 };
+    auto allocator                   = MakeAllocator().unwrap_unchecked();
+    auto local_buffer =
+        allocator.create_buffer(BufferInfo(), { .required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT })
+            .unwrap_unchecked();
+    auto host_buffer =
+        allocator.create_buffer(BufferInfo(), { .required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT })
+            .unwrap_unchecked();
+
+    context.driver_budget      = true;
+    context.host_budget        = 16384;
+    context.host_usage         = 4096;
+    context.second_local_usage = 512;
+    auto fallback              = allocator.device_local_memory_usage().unwrap_unchecked();
+    EXPECT_EQ(fallback.usage_bytes, 1024u);
+    EXPECT_TRUE(fallback.budget_bytes.is_none());
+    EXPECT_EQ(fallback.source, vvk::MemoryBudgetSource::AllocatorEstimate);
+
+    context.second_local_budget = 4096;
+    auto driver                 = allocator.device_local_memory_usage().unwrap_unchecked();
+    EXPECT_EQ(driver.usage_bytes, 768u);
+    EXPECT_EQ(driver.budget_bytes.unwrap_unchecked(), 12288u);
+    EXPECT_EQ(driver.source, vvk::MemoryBudgetSource::Driver);
+
+    context.second_local_budget = 0;
+    local_buffer.reset();
+    EXPECT_EQ(allocator.device_local_memory_usage()->usage_bytes, 1024u);
+    allocator.trim();
+    EXPECT_EQ(allocator.device_local_memory_usage()->usage_bytes, 0u);
+}
+TEST(Memory, DeviceLocalUsageIsUnavailableWithoutLocalHeap) {
+    FakeMemory context;
+    fake           = &context;
+    auto allocator = MakeAllocator().unwrap_unchecked();
+    EXPECT_TRUE(allocator.device_local_memory_usage().is_none());
 }
 TEST(Memory, SubmissionLeaseNeedsEveryCompletionSource) {
     FakeMemory context;
