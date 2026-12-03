@@ -380,6 +380,61 @@ TEST(Memory, MappingAtomsAndLifetime) {
     EXPECT_EQ(fake->frees, 1u);
     EXPECT_EQ(fake->unmaps, 1u);
 }
+TEST(Memory, ConcurrentMappingsAndAllocationReuse) {
+    FakeMemory context;
+    fake = &context;
+    {
+        auto                     allocator = MakeAllocator().unwrap();
+        const vvk::MemoryRequest host { .required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT };
+        const auto               a = allocator.create_buffer(BufferInfo(), host).unwrap();
+        const auto               b = allocator.create_buffer(BufferInfo(), host).unwrap();
+        ASSERT_EQ(a.allocation().info().memory, b.allocation().info().memory);
+        ASSERT_NE(a.allocation().info().offset, b.allocation().info().offset);
+
+        using rstd::sync::atomic::Atomic;
+        using rstd::sync::atomic::Ordering;
+        Atomic<unsigned> ready { 0 };
+        auto run = [&](const vvk::AllocatedBuffer& source, unsigned char value) -> bool {
+            ready.fetch_add(1, Ordering::Release);
+            while (ready.load(Ordering::Acquire) != 2) rstd::thread::yield_now();
+            for (unsigned i = 0; i < 256; ++i) {
+                auto resource = source.clone();
+                auto memory   = resource.allocation();
+                auto result   = memory.map();
+                if (result.is_err()) return false;
+                auto  mapping = result.unwrap_unchecked();
+                auto* bytes   = static_cast<unsigned char*>(mapping.data());
+                if (! bytes || mapping.size() != 73) return false;
+                bytes[0] = value;
+                rstd::thread::yield_now();
+                if (i % 16 == 0) {
+                    auto extra =
+                        allocator.create_buffer(BufferInfo(),
+                                                { .required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                                  .persistent_mapping = true });
+                    if (extra.is_err()) return false;
+                    allocator.trim();
+                }
+                if (bytes[0] != value || memory.flush().is_err()) return false;
+            }
+            return true;
+        };
+        auto first  = rstd::thread::spawn([&] {
+                         return run(a, 41);
+                      }).unwrap();
+        auto second = rstd::thread::spawn([&] {
+                          return run(b, 83);
+                      }).unwrap();
+        auto left   = rstd::move(first).join();
+        auto right  = rstd::move(second).join();
+        ASSERT_TRUE(left.is_ok() && right.is_ok());
+        EXPECT_TRUE(left.unwrap() && right.unwrap());
+        EXPECT_NE(fake->maps, 0u);
+        EXPECT_EQ(fake->maps, fake->unmaps);
+    }
+    EXPECT_EQ(fake->allocations, fake->frees);
+    EXPECT_EQ(fake->creates, fake->destroys);
+}
 TEST(Memory, VulkanFailuresAndUnsupportedRequests) {
     for (unsigned mode = 0; mode < 5; ++mode) {
         FakeMemory context;

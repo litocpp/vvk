@@ -4,13 +4,16 @@ export import :ffi.vulkan;
 import :dispatch;
 
 using namespace rstd::prelude;
+using rstd::sync::Mutex;
 using rstd::sync::atomic::Atomic;
 using rstd::sync::atomic::Ordering;
 
 export namespace vvk
 {
 
-/// Allocator handles require external synchronization unless specified otherwise.
+/// Allocators synchronize shared state across calls and their resource leases.
+/// Moving or resetting the same handle, access to overlapping mapped ranges, and GPU use
+/// still require synchronization by the caller. Dispatch callbacks must not reenter the allocator.
 /// The device and metadata allocator must outlive the allocator and its handles.
 struct MemoryDispatch {
     PFN_vkGetPhysicalDeviceProperties        properties {};
@@ -425,6 +428,7 @@ struct MemoryBlockSet {
         : owner(owner), blocks(alloc::vec::Vec<MemoryBlock*, MemoryMetadata>::new_in(metadata)) {}
 };
 struct MemoryState {
+    Mutex<empty>                     mutex { empty {} };
     MemoryAllocatorCreateInfo        info;
     MemoryMetadata                   metadata;
     MemoryBlockSet                   defaults;
@@ -457,7 +461,7 @@ struct MemoryRegion {
     alloc::RangeAllocation range;
     VkDeviceSize           requested;
     MemorySelectionInfo    selection;
-    rstd::size_t           refs { 1 };
+    Atomic<rstd::size_t>   refs { 1 };
     bool                   persistent {};
     bool                   rollback_block {};
     MemoryRegion(MemoryState* owner, MemoryBlock* block, alloc::RangeAllocation range,
@@ -495,10 +499,13 @@ void DestroyMemoryBlock(MemoryState* owner, MemoryBlock* block) {
     DeleteMemoryObject(owner->metadata, block);
 }
 void DropMemoryState(MemoryState* owner) {
-    if (--owner->refs != 0) return;
-    while (! owner->defaults.blocks.is_empty())
-        DestroyMemoryBlock(owner, owner->defaults.blocks[usize(0)]);
     const auto metadata = owner->metadata;
+    {
+        auto guard = owner->mutex.lock().unwrap();
+        if (--owner->refs != 0) return;
+        while (! owner->defaults.blocks.is_empty())
+            DestroyMemoryBlock(owner, owner->defaults.blocks[usize(0)]);
+    }
     DeleteMemoryObject(metadata, owner);
 }
 void DropMemoryBlockSet(MemoryBlockSet* set) {
@@ -507,9 +514,12 @@ void DropMemoryBlockSet(MemoryBlockSet* set) {
         DropMemoryState(owner);
         return;
     }
-    if (--set->refs != 0) return;
-    while (! set->blocks.is_empty()) DestroyMemoryBlock(owner, set->blocks[usize(0)]);
-    DeleteMemoryObject(owner->metadata, set);
+    {
+        auto guard = owner->mutex.lock().unwrap();
+        if (--set->refs != 0) return;
+        while (! set->blocks.is_empty()) DestroyMemoryBlock(owner, set->blocks[usize(0)]);
+        DeleteMemoryObject(owner->metadata, set);
+    }
     DropMemoryState(owner);
 }
 void TrimMemoryBlockSet(MemoryBlockSet* set) {
@@ -540,30 +550,33 @@ VkResult MapMemoryBlock(MemoryBlock* block) {
     return VK_SUCCESS;
 }
 void DropMemoryRegion(MemoryRegion* region) {
-    if (--region->refs != 0) return;
+    if (region->refs.fetch_sub(1, Ordering::AcqRel) != 1) return;
     auto* owner = region->owner;
     auto* block = region->block;
-    if (region->persistent) UnmapMemoryBlock(block);
-    block->ranges.deallocate(region->range.id);
     auto* set = block->collection;
-    --set->stats.allocation_count;
-    set->stats.requested_bytes -= region->requested;
-    set->stats.occupied_bytes -= region->range.size;
-    bool release_block = block->dedicated || region->rollback_block;
-    if (! release_block && block->ranges.counters().allocation_count == 0 &&
-        (! set->explicit_pool || set->blocks.len().to_primitive() > set->info.min_blocks)) {
-        for (auto* other : set->blocks) {
-            if (other != block && ! other->dedicated && other->type == block->type &&
-                other->resource_class == block->resource_class &&
-                other->allocation_flags == block->allocation_flags &&
-                other->ranges.counters().allocation_count == 0) {
-                release_block = true;
-                break;
+    {
+        auto guard = owner->mutex.lock().unwrap();
+        if (region->persistent) UnmapMemoryBlock(block);
+        block->ranges.deallocate(region->range.id);
+        --set->stats.allocation_count;
+        set->stats.requested_bytes -= region->requested;
+        set->stats.occupied_bytes -= region->range.size;
+        bool release_block = block->dedicated || region->rollback_block;
+        if (! release_block && block->ranges.counters().allocation_count == 0 &&
+            (! set->explicit_pool || set->blocks.len().to_primitive() > set->info.min_blocks)) {
+            for (auto* other : set->blocks) {
+                if (other != block && ! other->dedicated && other->type == block->type &&
+                    other->resource_class == block->resource_class &&
+                    other->allocation_flags == block->allocation_flags &&
+                    other->ranges.counters().allocation_count == 0) {
+                    release_block = true;
+                    break;
+                }
             }
         }
+        if (release_block) DestroyMemoryBlock(owner, block);
+        DeleteMemoryObject(owner->metadata, region);
     }
-    if (release_block) DestroyMemoryBlock(owner, block);
-    DeleteMemoryObject(owner->metadata, region);
     DropMemoryBlockSet(set);
 }
 
@@ -597,7 +610,7 @@ public:
     }
     bool             valid() const noexcept { return region_ != nullptr; }
     MemoryAllocation clone() const {
-        if (region_) ++region_->refs;
+        if (region_) region_->refs.fetch_add(1, Ordering::Relaxed);
         return MemoryAllocation(region_);
     }
     auto info() const noexcept -> MemoryInfo {
@@ -628,6 +641,12 @@ export class MemoryMapping {
     MemoryMapping(MemoryAllocation allocation, void* data, VkDeviceSize size)
         : allocation_(rstd::move(allocation)), data_(data), size_(size) {}
     friend class MemoryAllocation;
+    void unmap() {
+        if (! allocation_.valid()) return;
+        auto* region = allocation_.region_;
+        auto  guard  = region->owner->mutex.lock().unwrap();
+        UnmapMemoryBlock(region->block);
+    }
 
 public:
     MemoryMapping(const MemoryMapping&)            = delete;
@@ -638,16 +657,14 @@ public:
           size_(other.size_) {}
     MemoryMapping& operator=(MemoryMapping&& other) noexcept {
         if (this != &other) {
-            if (allocation_.valid()) UnmapMemoryBlock(allocation_.region_->block);
+            unmap();
             allocation_ = rstd::move(other.allocation_);
             data_       = rstd::exchange(other.data_, nullptr);
             size_       = other.size_;
         }
         return *this;
     }
-    ~MemoryMapping() {
-        if (allocation_.valid()) UnmapMemoryBlock(allocation_.region_->block);
-    }
+    ~MemoryMapping() { unmap(); }
     void*        data() const noexcept { return data_; }
     VkDeviceSize size() const noexcept { return size_; }
 };
@@ -663,6 +680,7 @@ auto MemoryAllocation::map(VkDeviceSize offset, VkDeviceSize size) const
     if (offset > rstd::size_t(-1) || region_->range.offset > rstd::size_t(-1) - offset ||
         size > rstd::size_t(-1) - region_->range.offset - offset)
         return Err(MemoryError { MemoryErrorKind::Unsupported });
+    auto guard  = region_->owner->mutex.lock().unwrap();
     auto result = MapMemoryBlock(region_->block);
     if (result != VK_SUCCESS) return Err(ApiMemoryError(result));
     auto pointer =
@@ -677,6 +695,7 @@ auto MemoryAllocation::cache_operation(VkDeviceSize offset, VkDeviceSize size,
     if (size > region_->requested - offset)
         return Err(MemoryError { MemoryErrorKind::InvalidRequest });
     if (size == 0) return Ok(empty {});
+    auto guard = region_->owner->mutex.lock().unwrap();
     if (region_->block->maps == 0) return Err(MemoryError { MemoryErrorKind::InvalidRequest });
     if (info().properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) return Ok(empty {});
     auto* owner = region_->owner;
@@ -711,19 +730,20 @@ struct MemoryResource {
     VkBuffer         buffer {};
     VkImage          image {};
     MemoryState*     owner;
-    rstd::size_t     refs { 1 };
+    Atomic<rstd::size_t> refs { 1 };
     MemoryResource(MemoryAllocation allocation, VkBuffer buffer, VkImage image, MemoryState* owner)
         : allocation(rstd::move(allocation)), buffer(buffer), image(image), owner(owner) {}
 };
 void DropMemoryResource(MemoryResource* resource) {
-    if (--resource->refs != 0) return;
+    if (resource->refs.fetch_sub(1, Ordering::AcqRel) != 1) return;
     auto* owner    = resource->owner;
-    auto  metadata = owner->metadata;
+    auto  allocation = rstd::move(resource->allocation);
+    auto  guard      = owner->mutex.lock().unwrap();
     if (resource->buffer)
         owner->info.dispatch.destroy_buffer(owner->info.device, resource->buffer, nullptr);
     if (resource->image)
         owner->info.dispatch.destroy_image(owner->info.device, resource->image, nullptr);
-    DeleteMemoryObject(metadata, resource);
+    DeleteMemoryObject(owner->metadata, resource);
 }
 
 export class AllocatedBuffer {
@@ -754,7 +774,7 @@ public:
     bool     valid() const noexcept { return resource_ != nullptr; }
     VkBuffer handle() const noexcept { return resource_ ? resource_->buffer : VK_NULL_HANDLE; }
     AllocatedBuffer clone() const {
-        if (resource_) ++resource_->refs;
+        if (resource_) resource_->refs.fetch_add(1, Ordering::Relaxed);
         return AllocatedBuffer(resource_);
     }
     MemoryAllocation allocation() const {
@@ -803,7 +823,7 @@ public:
     bool           valid() const noexcept { return resource_ != nullptr; }
     VkImage        handle() const noexcept { return resource_ ? resource_->image : VK_NULL_HANDLE; }
     AllocatedImage clone() const {
-        if (resource_) ++resource_->refs;
+        if (resource_) resource_->refs.fetch_add(1, Ordering::Relaxed);
         return AllocatedImage(resource_);
     }
     MemoryAllocation allocation() const {
@@ -822,6 +842,7 @@ export class MemoryAllocator {
     friend class MemoryPool;
     explicit MemoryAllocator(MemoryState* state): state_(state), set_(&state->defaults) {}
     explicit MemoryAllocator(MemoryBlockSet* set): state_(set->owner), set_(set) {}
+    auto budget_locked() const -> MemoryBudgetSnapshot;
     auto create_block(VkDeviceSize bytes, rstd::uint32_t type, MemoryClass cls,
                       VkMemoryAllocateFlags flags, bool separate, VkBuffer buffer, VkImage image,
                       bool within_budget) const -> Result<MemoryBlock*, MemoryError>;
@@ -923,6 +944,7 @@ public:
     auto device_local_memory_usage() const -> Option<DeviceLocalMemoryUsage>;
     void trim() const {
         if (! state_) return;
+        auto guard = state_->mutex.lock().unwrap();
         for (usize i {}; i < state_->blocks.len();) {
             auto* block = state_->blocks[i];
             auto* set   = block->collection;
@@ -956,10 +978,14 @@ public:
         return allocator_.create_image(info, request);
     }
     auto statistics() const -> MemoryPoolStatistics {
-        return allocator_.set_ ? allocator_.set_->stats : MemoryPoolStatistics {};
+        if (! allocator_.set_) return {};
+        auto guard = allocator_.state_->mutex.lock().unwrap();
+        return allocator_.set_->stats;
     }
     void trim() const {
-        if (allocator_.set_) TrimMemoryBlockSet(allocator_.set_);
+        if (! allocator_.set_) return;
+        auto guard = allocator_.state_->mutex.lock().unwrap();
+        TrimMemoryBlockSet(allocator_.set_);
     }
 };
 auto MemoryAllocator::create_pool(MemoryPoolCreateInfo info) const
@@ -979,13 +1005,16 @@ auto MemoryAllocator::create_pool(MemoryPoolCreateInfo info) const
         (state_->memory.memoryTypes[info.memory_type].propertyFlags &
          (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD)))
         return Err(MemoryError { MemoryErrorKind::Unsupported });
+    // Drop any partially created pool after releasing the lock.
+    MemoryPool result;
+    auto       guard = state_->mutex.lock().unwrap();
     auto* set = NewMemoryObject<MemoryBlockSet>(state_->metadata, state_, state_->metadata);
     if (! set) return Err(HostMemoryError());
     set->explicit_pool                        = true;
     set->info                                 = info;
     set->info.block_policy.dedicated_fallback = false;
     ++state_->refs;
-    MemoryPool result(set);
+    result = MemoryPool(set);
     for (rstd::uint32_t i = 0; i < info.min_blocks; ++i) {
         auto block = result.allocator_.create_block(policy.initial_size,
                                                     info.memory_type,
@@ -1005,8 +1034,13 @@ auto MemoryAllocator::create_pool(MemoryPoolCreateInfo info) const
 }
 
 auto MemoryAllocator::budget() const -> MemoryBudgetSnapshot {
+    if (! state_) return {};
+    auto guard = state_->mutex.lock().unwrap();
+    return budget_locked();
+}
+
+auto MemoryAllocator::budget_locked() const -> MemoryBudgetSnapshot {
     MemoryBudgetSnapshot result;
-    if (! state_) return result;
     result.heap_count = state_->memory.memoryHeapCount;
     for (rstd::uint32_t i = 0; i < result.heap_count; ++i) {
         result.heaps[i].heap_size = state_->memory.memoryHeaps[i].size;
@@ -1039,9 +1073,12 @@ auto MemoryAllocator::budget() const -> MemoryBudgetSnapshot {
 auto MemoryAllocator::device_local_memory_usage() const -> Option<DeviceLocalMemoryUsage> {
     if (! state_) return None();
     const auto&  memory                = state_->memory;
-    const auto   driver                = state_->info.memory_budget_enabled
-                                             ? QueryDriverBudget(*state_)
-                                             : VkPhysicalDeviceMemoryBudgetPropertiesEXT {};
+    const auto   driver                = [&] {
+        if (! state_->info.memory_budget_enabled)
+            return VkPhysicalDeviceMemoryBudgetPropertiesEXT {};
+        auto guard = state_->mutex.lock().unwrap();
+        return QueryDriverBudget(*state_);
+    }();
     bool         has_local_heap        = false;
     bool         all_budgets_available = true;
     VkDeviceSize usage {}, budget {};
@@ -1081,7 +1118,7 @@ auto MemoryAllocator::create_block(VkDeviceSize bytes, rstd::uint32_t type, Memo
     if (state_->blocks.len().to_primitive() >= state_->properties.limits.maxMemoryAllocationCount)
         return error(VK_ERROR_TOO_MANY_OBJECTS);
     if (within_budget) {
-        const auto heap = budget().heaps[heap_index];
+        const auto heap = budget_locked().heaps[heap_index];
         if (heap.usage > heap.budget || bytes > heap.budget - heap.usage)
             return error(VK_ERROR_OUT_OF_DEVICE_MEMORY);
     }
@@ -1304,21 +1341,27 @@ auto MemoryAllocator::allocate(const VkMemoryRequirements&          req,
                 : dedicated.prefersDedicatedAllocation ? MemoryDedicatedReason::DriverPreferred
                 : prefer_dedicated                     ? MemoryDedicatedReason::LargeResource
                                                        : MemoryDedicatedReason::SharedExhausted;
+        auto rollback = [&] {
+            block->ranges.deallocate(range.id);
+            if (new_block) DestroyMemoryBlock(state_, block);
+        };
+        if (request.persistent_mapping) {
+            auto mapped = MapMemoryBlock(block);
+            if (mapped != VK_SUCCESS) {
+                rollback();
+                return traced(ApiMemoryError(mapped));
+            }
+        }
         auto* region = NewMemoryObject<MemoryRegion>(
             state_->metadata, state_, block, range, req.size, selection);
         if (! region) {
-            block->ranges.deallocate(range.id);
-            if (new_block) DestroyMemoryBlock(state_, block);
+            if (request.persistent_mapping) UnmapMemoryBlock(block);
+            rollback();
             return traced(HostMemoryError());
         }
         region->rollback_block = new_block;
-        MemoryAllocation result(region);
-        if (request.persistent_mapping) {
-            auto mapped = MapMemoryBlock(block);
-            if (mapped != VK_SUCCESS) return traced(ApiMemoryError(mapped));
-            region->persistent = true;
-        }
-        return Ok(rstd::move(result));
+        region->persistent     = request.persistent_mapping;
+        return Ok(MemoryAllocation(region));
     }
     return traced(last);
 }
@@ -1331,6 +1374,8 @@ auto MemoryAllocator::create_buffer(const VkBufferCreateInfo& info, MemoryReques
     const auto constraints = parsed.unwrap_unchecked();
     if (constraints.allocation_flags && ! state_->info.buffer_device_address_enabled)
         return Err(MemoryError { MemoryErrorKind::Unsupported });
+    MemoryAllocation memory;
+    auto             guard = state_->mutex.lock().unwrap();
     VkBuffer buffer {};
     auto result = state_->info.dispatch.create_buffer(state_->info.device, &info, nullptr, &buffer);
     if (result != VK_SUCCESS) return Err(ApiMemoryError(result));
@@ -1346,7 +1391,7 @@ auto MemoryAllocator::create_buffer(const VkBufferCreateInfo& info, MemoryReques
         state_->info.dispatch.destroy_buffer(state_->info.device, buffer, nullptr);
         return Err(allocation.unwrap_err_unchecked());
     }
-    auto memory      = allocation.unwrap_unchecked();
+    memory           = allocation.unwrap_unchecked();
     auto memory_info = memory.info();
     result           = state_->info.dispatch.bind_buffer(
         state_->info.device, buffer, memory_info.memory, memory_info.offset);
@@ -1373,6 +1418,8 @@ auto MemoryAllocator::create_image(const VkImageCreateInfo& info, MemoryRequest 
     auto parsed = ParseResourceMemoryConstraints(info, state_->info.image_format_list_enabled);
     if (parsed.is_err()) return Err(parsed.unwrap_err_unchecked());
     const auto constraints = parsed.unwrap_unchecked();
+    MemoryAllocation memory;
+    auto             guard = state_->mutex.lock().unwrap();
     VkImage    image {};
     auto result = state_->info.dispatch.create_image(state_->info.device, &info, nullptr, &image);
     if (result != VK_SUCCESS) return Err(ApiMemoryError(result));
@@ -1388,7 +1435,7 @@ auto MemoryAllocator::create_image(const VkImageCreateInfo& info, MemoryRequest 
         state_->info.dispatch.destroy_image(state_->info.device, image, nullptr);
         return Err(allocation.unwrap_err_unchecked());
     }
-    auto memory      = allocation.unwrap_unchecked();
+    memory           = allocation.unwrap_unchecked();
     auto memory_info = memory.info();
     result           = state_->info.dispatch.bind_image(
         state_->info.device, image, memory_info.memory, memory_info.offset);
