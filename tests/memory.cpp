@@ -6,7 +6,54 @@ using namespace rstd::prelude;
 
 namespace
 {
+using rstd::sync::Mutex;
+using rstd::sync::atomic::Atomic;
+using rstd::sync::atomic::Ordering;
+
+template<class Ready>
+bool WaitForMemoryTest(Ready ready, rstd::uint64_t seconds = 2) {
+    const auto start = rstd::time::Instant::now();
+    while (! ready()) {
+        if (start.elapsed() >= rstd::time::Duration::from_secs(u64(seconds))) return false;
+        rstd::thread::sleep(rstd::time::Duration::from_millis(u64(1)));
+    }
+    return true;
+}
+struct PausedMemoryCall {
+    enum class Kind
+    {
+        Allocate,
+        Map,
+        BindBuffer
+    };
+    Kind         kind;
+    VkDeviceSize target;
+    VkResult     result { VK_SUCCESS };
+    Atomic<bool> entered { false }, released { false };
+
+    auto wait_at(Kind call, VkDeviceSize key) -> VkResult {
+        if (kind != call || target != key) return VK_SUCCESS;
+        entered.store(true, Ordering::Release);
+        if (! WaitForMemoryTest(
+                [&] {
+                    return released.load(Ordering::Acquire);
+                },
+                8)) {
+            ADD_FAILURE() << "Timed out waiting to release a Vulkan memory call";
+            return VK_ERROR_UNKNOWN;
+        }
+        return result;
+    }
+    bool wait_for_entry() {
+        return WaitForMemoryTest([&] {
+            return entered.load(Ordering::Acquire);
+        });
+    }
+    void release() { released.store(true, Ordering::Release); }
+};
 struct FakeMemory {
+    Mutex<empty>      mutex;
+    PausedMemoryCall* pause {};
     struct Block {
         bool                  live {};
         VkDeviceSize          size {};
@@ -80,6 +127,7 @@ VKAPI_ATTR void VKAPI_CALL Properties2(VkPhysicalDevice gpu, VkPhysicalDevicePro
 }
 VKAPI_ATTR void VKAPI_CALL MemoryProperties(VkPhysicalDevice,
                                             VkPhysicalDeviceMemoryProperties2* p) {
+    auto guard                              = fake->mutex.lock().unwrap();
     p->memoryProperties                     = {};
     p->memoryProperties.memoryHeapCount     = 1;
     p->memoryProperties.memoryHeaps[0].size = fake->heap_size;
@@ -100,6 +148,10 @@ VKAPI_ATTR void VKAPI_CALL MemoryProperties(VkPhysicalDevice,
 }
 VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkMemoryAllocateInfo*         info,
                                         const VkAllocationCallbacks*, VkDeviceMemory* out) {
+    auto delayed =
+        fake->pause ? fake->pause->wait_at(PausedMemoryCall::Kind::Allocate, info->memoryTypeIndex)
+                    : VK_SUCCESS;
+    auto                                 guard            = fake->mutex.lock().unwrap();
     const VkMemoryDedicatedAllocateInfo* dedicated_info   = nullptr;
     VkMemoryAllocateFlags                allocation_flags = 0;
     for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next;
@@ -117,6 +169,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkMemoryAllocateInfo*   
     fake->attempts[fake->attempt_count++] = { info->allocationSize,
                                               info->memoryTypeIndex,
                                               separate };
+    if (delayed != VK_SUCCESS) return delayed;
     if (fake->fail_at_attempt && fake->attempt_count == fake->fail_at_attempt)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (fake->reject_types & (1u << info->memoryTypeIndex)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -143,8 +196,10 @@ VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkMemoryAllocateInfo*   
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL Free(VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
+    auto  guard = fake->mutex.lock().unwrap();
     auto& block = fake->blocks[index(memory)];
     EXPECT_TRUE(block.live);
+    EXPECT_EQ(block.maps, 0u);
     for (const auto& b : fake->buffers) EXPECT_FALSE(b.live && b.memory == memory);
     for (const auto& i : fake->images) EXPECT_FALSE(i.live && i.memory == memory);
     block.live = false;
@@ -152,6 +207,7 @@ VKAPI_ATTR void VKAPI_CALL Free(VkDevice, VkDeviceMemory memory, const VkAllocat
 }
 VKAPI_ATTR VkResult VKAPI_CALL CreateBuffer(VkDevice, const VkBufferCreateInfo*     info,
                                             const VkAllocationCallbacks*, VkBuffer* out) {
+    auto guard = fake->mutex.lock().unwrap();
     if (fake->fail_create) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto i                 = fake->next_buffer++;
     fake->buffers[i].live  = true;
@@ -162,12 +218,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateBuffer(VkDevice, const VkBufferCreateInfo* 
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
+    auto guard = fake->mutex.lock().unwrap();
     EXPECT_TRUE(fake->buffers[index(buffer)].live);
     fake->buffers[index(buffer)].live = false;
     ++fake->destroys;
 }
 VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice, const VkImageCreateInfo*     info,
                                            const VkAllocationCallbacks*, VkImage* out) {
+    auto guard = fake->mutex.lock().unwrap();
     if (fake->fail_create) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     fake->image_flags    = info->flags;
     fake->image_chain    = info->pNext;
@@ -178,6 +236,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice, const VkImageCreateInfo*   
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice, VkImage image, const VkAllocationCallbacks*) {
+    auto guard = fake->mutex.lock().unwrap();
     EXPECT_TRUE(fake->images[index(image)].live);
     fake->images[index(image)].live = false;
     ++fake->destroys;
@@ -192,24 +251,32 @@ void Requirements(VkMemoryRequirements2* req, VkDeviceSize size) {
 }
 VKAPI_ATTR void VKAPI_CALL BufferRequirements(VkDevice, const VkBufferMemoryRequirementsInfo2* info,
                                               VkMemoryRequirements2* req) {
+    auto guard = fake->mutex.lock().unwrap();
     Requirements(req,
                  fake->requirement_size ? fake->requirement_size
                                         : fake->buffers[index(info->buffer)].size);
 }
 VKAPI_ATTR void VKAPI_CALL ImageRequirements(VkDevice, const VkImageMemoryRequirementsInfo2*,
                                              VkMemoryRequirements2* req) {
+    auto guard = fake->mutex.lock().unwrap();
     Requirements(req, 128);
 }
 VKAPI_ATTR VkResult VKAPI_CALL BindBuffer(VkDevice, VkBuffer buffer, VkDeviceMemory memory,
                                           VkDeviceSize offset) {
+    auto delayed =
+        fake->pause ? fake->pause->wait_at(PausedMemoryCall::Kind::BindBuffer, offset) : VK_SUCCESS;
+    if (delayed != VK_SUCCESS) return delayed;
+    auto guard = fake->mutex.lock().unwrap();
     if (fake->fail_bind) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     EXPECT_EQ(offset % 16, 0u);
+    EXPECT_TRUE(fake->blocks[index(memory)].live);
     fake->buffers[index(buffer)].memory = memory;
     fake->buffers[index(buffer)].offset = offset;
     return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL BindImage(VkDevice, VkImage image, VkDeviceMemory memory,
                                          VkDeviceSize offset) {
+    auto guard = fake->mutex.lock().unwrap();
     if (fake->fail_bind) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     EXPECT_EQ(offset % 16, 0u);
     fake->images[index(image)].memory = memory;
@@ -217,8 +284,13 @@ VKAPI_ATTR VkResult VKAPI_CALL BindImage(VkDevice, VkImage image, VkDeviceMemory
 }
 VKAPI_ATTR VkResult VKAPI_CALL Map(VkDevice, VkDeviceMemory memory, VkDeviceSize offset,
                                    VkDeviceSize, VkMemoryMapFlags, void**        out) {
+    auto delayed =
+        fake->pause ? fake->pause->wait_at(PausedMemoryCall::Kind::Map, index(memory)) : VK_SUCCESS;
+    if (delayed != VK_SUCCESS) return delayed;
+    auto guard = fake->mutex.lock().unwrap();
     if (fake->fail_map) return VK_ERROR_MEMORY_MAP_FAILED;
     auto& b = fake->blocks[index(memory)];
+    EXPECT_TRUE(b.live);
     if (b.size > sizeof(b.data)) return VK_ERROR_MEMORY_MAP_FAILED;
     EXPECT_EQ(b.maps, 0u);
     ++b.maps;
@@ -227,12 +299,14 @@ VKAPI_ATTR VkResult VKAPI_CALL Map(VkDevice, VkDeviceMemory memory, VkDeviceSize
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL Unmap(VkDevice, VkDeviceMemory memory) {
-    auto& b = fake->blocks[index(memory)];
+    auto  guard = fake->mutex.lock().unwrap();
+    auto& b     = fake->blocks[index(memory)];
     EXPECT_EQ(b.maps, 1u);
     --b.maps;
     ++fake->unmaps;
 }
 VKAPI_ATTR VkResult VKAPI_CALL Flush(VkDevice, unsigned count, const VkMappedMemoryRange* ranges) {
+    auto guard = fake->mutex.lock().unwrap();
     EXPECT_EQ(count, 1u);
     fake->last_range = *ranges;
     ++fake->flushes;
@@ -240,6 +314,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Flush(VkDevice, unsigned count, const VkMappedMem
 }
 VKAPI_ATTR VkResult VKAPI_CALL Invalidate(VkDevice, unsigned count,
                                           const VkMappedMemoryRange* ranges) {
+    auto guard = fake->mutex.lock().unwrap();
     EXPECT_EQ(count, 1u);
     fake->last_range = *ranges;
     ++fake->invalidates;
@@ -247,6 +322,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Invalidate(VkDevice, unsigned count,
 }
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL BufferAddress(VkDevice,
                                                     const VkBufferDeviceAddressInfo* info) {
+    auto guard = fake->mutex.lock().unwrap();
     ++fake->address_queries;
     const auto& buffer = fake->buffers[index(info->buffer)];
     EXPECT_TRUE(buffer.live);
@@ -391,12 +467,13 @@ TEST(Memory, ConcurrentMappingsAndAllocationReuse) {
         ASSERT_EQ(a.allocation().info().memory, b.allocation().info().memory);
         ASSERT_NE(a.allocation().info().offset, b.allocation().info().offset);
 
-        using rstd::sync::atomic::Atomic;
-        using rstd::sync::atomic::Ordering;
         Atomic<unsigned> ready { 0 };
         auto run = [&](const vvk::AllocatedBuffer& source, unsigned char value) -> bool {
             ready.fetch_add(1, Ordering::Release);
-            while (ready.load(Ordering::Acquire) != 2) rstd::thread::yield_now();
+            if (! WaitForMemoryTest([&] {
+                    return ready.load(Ordering::Acquire) == 2;
+                }))
+                return false;
             for (unsigned i = 0; i < 256; ++i) {
                 auto resource = source.clone();
                 auto memory   = resource.allocation();
@@ -1563,6 +1640,158 @@ auto PoolInfo(unsigned type = 0) -> vvk::MemoryPoolCreateInfo {
     return { .memory_type = type, .block_policy = { 256, 1024, 0, true } };
 }
 } // namespace
+TEST(MemoryPool, ConcurrentDeviceBlockReservations) {
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        SCOPED_TRACE(mode);
+        FakeMemory context;
+        fake = &context;
+        if (mode == 1) fake->max_allocations = 1;
+        if (mode == 2) fake->heap_size = 256;
+        if (mode == 3) {
+            fake->driver_budget = true;
+            fake->budget        = 400;
+            fake->driver_usage  = 100;
+        }
+        auto             allocator = MakeAllocator().unwrap();
+        auto             first     = allocator.create_pool(PoolInfo(0)).unwrap();
+        auto             second    = allocator.create_pool(PoolInfo(1)).unwrap();
+        PausedMemoryCall pause { PausedMemoryCall::Kind::Allocate,
+                                 0,
+                                 mode == 0 ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY };
+        fake->pause = &pause;
+        const vvk::MemoryRequest request { .within_budget = true };
+        auto                     worker = rstd::thread::spawn([&] {
+                          return first.create_buffer(BufferInfo(), request);
+                                          }).unwrap();
+        EXPECT_TRUE(pause.wait_for_entry());
+        Atomic<bool> done { false };
+        auto         other = rstd::thread::spawn([&] {
+                         auto result = second.create_buffer(BufferInfo(), request);
+                         done.store(true, Ordering::Release);
+                         return result;
+                             }).unwrap();
+        EXPECT_TRUE(WaitForMemoryTest([&] {
+            return done.load(Ordering::Acquire);
+        }));
+        pause.release();
+        auto left   = rstd::move(worker).join().unwrap();
+        auto right  = rstd::move(other).join().unwrap();
+        fake->pause = nullptr;
+        EXPECT_EQ(left.is_ok(), mode == 0);
+        if (mode == 0) {
+            EXPECT_TRUE(right.is_ok());
+            EXPECT_EQ(allocator.budget().heaps[0].block_count, 2u);
+        } else {
+            ASSERT_TRUE(right.is_err());
+            const auto error = right.unwrap_err_unchecked();
+            EXPECT_EQ(error.api_result,
+                      mode == 1 ? VK_ERROR_TOO_MANY_OBJECTS : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            EXPECT_EQ(error.device_allocation_attempts, 0u);
+            EXPECT_EQ(allocator.budget().heaps[0].block_count, 0u);
+            EXPECT_TRUE(second.create_buffer(BufferInfo(), request).is_ok());
+        }
+    }
+}
+TEST(MemoryPool, IndependentMappingsWithinOnePool) {
+    FakeMemory context;
+    fake                           = &context;
+    auto allocator                 = MakeAllocator().unwrap();
+    auto info                      = PoolInfo();
+    info.block_policy.maximum_size = info.block_policy.initial_size;
+    auto pool                      = allocator.create_pool(info).unwrap();
+    auto first                     = pool.create_buffer(BufferInfo(256)).unwrap();
+    auto second                    = pool.create_buffer(BufferInfo(128)).unwrap();
+    auto memory                    = first.allocation().info().memory;
+    ASSERT_NE(memory, second.allocation().info().memory);
+    PausedMemoryCall pause { PausedMemoryCall::Kind::Map, index(memory) };
+    fake->pause = &pause;
+    auto worker = rstd::thread::spawn([&] {
+                      return first.allocation().map().is_ok();
+                  }).unwrap();
+    EXPECT_TRUE(pause.wait_for_entry());
+    Atomic<bool> done { false };
+    auto         other = rstd::thread::spawn([&] {
+                     auto mapping = second.allocation().map();
+                     auto buffer =
+                         pool.create_buffer(BufferInfo(128), { .existing_blocks_only = true });
+                     const bool result = mapping.is_ok() && buffer.is_ok() &&
+                                         buffer.unwrap_unchecked().allocation().info().memory ==
+                                             second.allocation().info().memory;
+                     done.store(true, Ordering::Release);
+                     return result;
+                         }).unwrap();
+    EXPECT_TRUE(WaitForMemoryTest([&] {
+        return done.load(Ordering::Acquire);
+    }));
+    pause.release();
+    EXPECT_TRUE(rstd::move(worker).join().unwrap());
+    EXPECT_TRUE(rstd::move(other).join().unwrap());
+    fake->pause = nullptr;
+    EXPECT_EQ(fake->maps, 2u);
+    EXPECT_EQ(fake->maps, fake->unmaps);
+}
+TEST(MemoryPool, DeviceTraversalDuringPoolChurn) {
+    FakeMemory context;
+    fake            = &context;
+    auto allocator  = MakeAllocator().unwrap();
+    auto info       = PoolInfo();
+    info.min_blocks = 1;
+    Atomic<bool> visiting { false };
+    auto         worker = rstd::thread::spawn([&] {
+                      if (! WaitForMemoryTest([&] {
+                              return visiting.load(Ordering::Acquire);
+                          }))
+                          return false;
+                      for (unsigned i = 0; i < 48; ++i) {
+                          auto pool   = allocator.create_pool(info).unwrap();
+                          auto buffer = pool.create_buffer(BufferInfo()).unwrap();
+                          pool.reset();
+                          rstd::thread::yield_now();
+                      }
+                      return true;
+                          }).unwrap();
+    visiting.store(true, Ordering::Release);
+    for (unsigned i = 0; i < 192; ++i) {
+        allocator.trim();
+        const auto heap = allocator.budget().heaps[0];
+        EXPECT_LE(heap.allocation_count, heap.block_count);
+        EXPECT_EQ(heap.block_bytes, heap.block_count * info.block_policy.initial_size);
+        rstd::thread::yield_now();
+    }
+    EXPECT_TRUE(rstd::move(worker).join().unwrap());
+    EXPECT_EQ(allocator.budget().heaps[0].block_count, 0u);
+    EXPECT_EQ(fake->allocations, fake->frees);
+}
+TEST(MemoryPool, FailedBindKeepsConcurrentAllocation) {
+    FakeMemory context;
+    fake                       = &context;
+    auto             allocator = MakeAllocator().unwrap();
+    auto             pool      = allocator.create_pool(PoolInfo()).unwrap();
+    PausedMemoryCall pause { PausedMemoryCall::Kind::BindBuffer, 0, VK_ERROR_OUT_OF_DEVICE_MEMORY };
+    fake->pause = &pause;
+    auto worker = rstd::thread::spawn([&] {
+                      return pool.create_buffer(BufferInfo());
+                  }).unwrap();
+    EXPECT_TRUE(pause.wait_for_entry());
+    auto other = rstd::thread::spawn([&] {
+                     return pool.create_buffer(BufferInfo());
+                 }).unwrap();
+    EXPECT_TRUE(WaitForMemoryTest([&] {
+        return pool.statistics().allocation_count == 2;
+    }));
+    pause.release();
+    EXPECT_TRUE(rstd::move(worker).join().unwrap().is_err());
+    auto second = rstd::move(other).join().unwrap();
+    fake->pause = nullptr;
+    ASSERT_TRUE(second.is_ok());
+    EXPECT_EQ(fake->allocations, 1u);
+    EXPECT_EQ(fake->frees, 0u);
+    auto buffer = second.unwrap_unchecked();
+    EXPECT_TRUE(buffer.allocation().map().is_ok());
+    buffer.reset();
+    allocator.trim();
+    EXPECT_EQ(fake->allocations, fake->frees);
+}
 TEST(MemoryPool, IsolationCompatibilityAndCounters) {
     FakeMemory context;
     fake = &context;
