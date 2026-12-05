@@ -37,6 +37,95 @@ struct DescriptorDeviceDispatch {
     }
 };
 
+struct DescriptorPoolDemand {
+    rstd::uint32_t              sets {};
+    slice<VkDescriptorPoolSize> sizes;
+};
+
+struct DescriptorSetKey {
+    VkDescriptorSetLayout layout {};
+    rstd::uint64_t        index {};
+    rstd::uint64_t        generation {};
+
+    auto operator==(const DescriptorSetKey&) const noexcept -> bool = default;
+};
+
+struct DescriptorAllocationCounts {
+    unsigned pools {};
+    unsigned sets {};
+};
+
+class DescriptorRecycler;
+
+// A batch owns its pools exclusively. The device must outlive it and its recycler.
+class DescriptorBatch final {
+public:
+    DescriptorBatch() = default;
+    DescriptorBatch(DescriptorBatch&&) noexcept;
+    auto operator=(DescriptorBatch&&) noexcept -> DescriptorBatch&;
+    DescriptorBatch(const DescriptorBatch&)                    = delete;
+    auto operator=(const DescriptorBatch&) -> DescriptorBatch& = delete;
+
+    // The caller must write the returned set before binding and synchronize access to this batch.
+    auto allocate(DescriptorSetKey, VkDescriptorSet&, DescriptorAllocationCounts&) -> VkResult;
+
+private:
+    friend class DescriptorRecycler;
+
+    struct LayoutSets {
+        DescriptorSetKey                key;
+        rstd::vec::Vec<VkDescriptorSet> sets;
+        usize                           cursor {};
+    };
+
+    struct Pool {
+        VkDevice                    device {};
+        VkDescriptorPool            handle {};
+        PFN_vkDestroyDescriptorPool destroy {};
+        rstd::vec::Vec<LayoutSets>  layouts;
+        rstd::uint32_t              allocated {};
+
+        Pool(VkDevice, VkDescriptorPool, PFN_vkDestroyDescriptorPool) noexcept;
+        Pool(Pool&&) noexcept;
+        ~Pool();
+
+        auto find(DescriptorSetKey) -> LayoutSets*;
+        auto allocate(PFN_vkAllocateDescriptorSets, DescriptorSetKey, VkDescriptorSet&,
+                      DescriptorAllocationCounts&) -> VkResult;
+    };
+
+    DescriptorBatch(const DescriptorRecycler*, rstd::uint64_t, VkDevice, DescriptorDeviceDispatch,
+                    DescriptorPoolDemand);
+    auto covers(VkDevice, DescriptorDeviceDispatch, DescriptorPoolDemand) const -> bool;
+    void retire();
+
+    const DescriptorRecycler*            m_recycler {};
+    rstd::uint64_t                       m_generation {};
+    VkDevice                             m_device {};
+    DescriptorDeviceDispatch             m_dispatch;
+    rstd::uint32_t                       m_sets {};
+    rstd::vec::Vec<VkDescriptorPoolSize> m_sizes;
+    rstd::vec::Vec<Pool>                 m_pools;
+};
+
+// Access to a recycler is serialized by its owner; checked-out batches are independent.
+class DescriptorRecycler final {
+public:
+    DescriptorRecycler()                                             = default;
+    DescriptorRecycler(const DescriptorRecycler&)                    = delete;
+    auto operator=(const DescriptorRecycler&) -> DescriptorRecycler& = delete;
+
+    auto acquire(VkDevice, DescriptorDeviceDispatch, DescriptorPoolDemand) -> DescriptorBatch;
+    // All recordings and GPU use must have retired, or the device must permit destruction.
+    // reusable=false destroys the batch instead of returning it to the cache.
+    void release(DescriptorBatch, bool reusable);
+    void clear();
+
+private:
+    rstd::uint64_t                  m_generation {};
+    rstd::vec::Vec<DescriptorBatch> m_idle;
+};
+
 class DescriptorArenaGeneration;
 
 struct DescriptorArenaCreateResult {
@@ -86,61 +175,10 @@ public:
 
     static DescriptorArenaCreateResult Create(VkDevice device, rstd::uint32_t max_sets,
                                               slice<VkDescriptorPoolSize> sizes,
-                                              DescriptorDeviceDispatch    dispatch) {
-        if (device == VK_NULL_HANDLE || max_sets == 0 || sizes.len() == usize() ||
-            ! dispatch.valid()) {
-            return { .api_result = VK_ERROR_INITIALIZATION_FAILED };
-        }
-
-        VkDescriptorPoolCreateInfo create_info {
-            .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .pNext         = nullptr,
-            .flags         = 0,
-            .maxSets       = max_sets,
-            .poolSizeCount = vk_count(sizes.len()),
-            .pPoolSizes    = sizes.as_raw_ptr(),
-        };
-        VkDescriptorPool pool   = VK_NULL_HANDLE;
-        const auto       result = dispatch.create_pool(device, &create_info, nullptr, &pool);
-        if (result != VK_SUCCESS || pool == VK_NULL_HANDLE) {
-            return { .api_result = result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result };
-        }
-        return DescriptorArenaCreateResult {
-            .api_result = VK_SUCCESS,
-            .arena = Some(rstd::sync::Arc<DescriptorArenaGeneration>::make(device, pool, dispatch)),
-        };
-    }
+                                              DescriptorDeviceDispatch    dispatch);
 
     static DescriptorSetAllocationResult
-    Allocate(const rstd::sync::Arc<DescriptorArenaGeneration>& arena,
-             VkDescriptorSetLayout                             layout) {
-        const auto* self = arena.as_ptr().as_raw_ptr();
-        if (layout == VK_NULL_HANDLE || self->m_pool == VK_NULL_HANDLE ||
-            self->m_dispatch.allocate_sets == nullptr) {
-            return { .api_result = VK_ERROR_INITIALIZATION_FAILED };
-        }
-        VkDescriptorSetAllocateInfo allocate_info {
-            .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .pNext              = nullptr,
-            .descriptorPool     = self->m_pool,
-            .descriptorSetCount = 1,
-            .pSetLayouts        = &layout,
-        };
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        const auto result   = self->m_dispatch.allocate_sets(self->m_device, &allocate_info, &set);
-        if (result != VK_SUCCESS || set == VK_NULL_HANDLE) {
-            return { .api_result = result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result };
-        }
-        return DescriptorSetAllocationResult {
-            .api_result = VK_SUCCESS,
-            .lease =
-                DescriptorSetLease {
-                    .handle = set,
-                    .layout = layout,
-                    .owner  = Some(arena.clone()),
-                },
-        };
-    }
+    Allocate(const rstd::sync::Arc<DescriptorArenaGeneration>& arena, VkDescriptorSetLayout layout);
 
     VkDevice                        device() const noexcept { return m_device; }
     VkDescriptorPool                pool() const noexcept { return m_pool; }
@@ -154,6 +192,18 @@ public:
     VkDevice                 m_device { VK_NULL_HANDLE };
     VkDescriptorPool         m_pool { VK_NULL_HANDLE };
     DescriptorDeviceDispatch m_dispatch;
+};
+
+// Allocation is serialized by the owner. Existing leases outlive clear() and pool replacement.
+class DescriptorLeaseAllocator final {
+public:
+    // Demand configures new pools. Clear the allocator before switching devices.
+    auto allocate(VkDevice, DescriptorDeviceDispatch, DescriptorPoolDemand, VkDescriptorSetLayout)
+        -> DescriptorSetAllocationResult;
+    void clear();
+
+private:
+    Option<rstd::sync::Arc<DescriptorArenaGeneration>> m_pool;
 };
 
 enum class DescriptorUpdateStatus
