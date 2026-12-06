@@ -177,6 +177,8 @@ struct MemorySelectionInfo {
     bool                  type_fallback {};
     rstd::uint32_t        device_allocation_attempts {};
 };
+using MemoryUsageTag                             = rstd::uint8_t;
+inline constexpr unsigned memory_usage_tag_count = 8;
 struct MemoryRequest {
     VkMemoryPropertyFlags required {};
     // Explicit preferences rank ahead of inferred access and placement preferences.
@@ -187,7 +189,9 @@ struct MemoryRequest {
     MemoryHostAccess      host_access { MemoryHostAccess::None };
     MemoryPreference      preference { MemoryPreference::Automatic };
     // Forbids new VkDeviceMemory; CPU metadata allocation can still occur.
-    bool                 existing_blocks_only {};
+    bool existing_blocks_only {};
+    // An accounting tag. Zero and values outside the range select the unspecified bucket.
+    MemoryUsageTag       usage_tag {};
     static MemoryRequest Upload() {
         MemoryRequest result;
         result.host_access = MemoryHostAccess::SequentialWrite;
@@ -227,6 +231,10 @@ struct DeviceLocalMemoryUsage {
     VkDeviceSize         usage_bytes {};
     Option<VkDeviceSize> budget_bytes;
     MemoryBudgetSource   source { MemoryBudgetSource::AllocatorEstimate };
+};
+struct DeviceLocalMemoryBreakdown {
+    VkDeviceSize block_bytes {};
+    VkDeviceSize occupied_bytes_by_tag[memory_usage_tag_count] {};
 };
 
 class MemoryAllocator;
@@ -437,6 +445,7 @@ struct MemoryBlockSet {
     Mutex<empty>         mutex;
     Blocks               blocks;
     MemoryPoolStatistics stats {};
+    VkDeviceSize         occupied_bytes_by_tag[memory_usage_tag_count] {};
     MemoryBlockSet(): blocks(Blocks::new_in(alloc::allocator_ref(alloc::GLOBAL))) {}
     MemoryBlockSet(MemoryState* owner, MemoryMetadata metadata, MemoryPoolCreateInfo info)
         : owner(owner), info(info), explicit_pool(true), blocks(Blocks::new_in(metadata)) {}
@@ -526,10 +535,16 @@ struct MemoryRegion {
     VkDeviceSize           requested;
     MemorySelectionInfo    selection;
     Atomic<rstd::size_t>   refs { 1 };
+    MemoryUsageTag         usage_tag;
     bool                   persistent {};
     MemoryRegion(MemoryState* owner, MemoryBlock* block, alloc::RangeAllocation range,
-                 VkDeviceSize requested, MemorySelectionInfo selection)
-        : owner(owner), block(block), range(range), requested(requested), selection(selection) {
+                 VkDeviceSize requested, MemorySelectionInfo selection, MemoryUsageTag usage_tag)
+        : owner(owner),
+          block(block),
+          range(range),
+          requested(requested),
+          selection(selection),
+          usage_tag(usage_tag < memory_usage_tag_count ? usage_tag : MemoryUsageTag {}) {
         if (block->collection->explicit_pool)
             block->collection->refs.fetch_add(1, Ordering::Relaxed);
         else
@@ -538,6 +553,7 @@ struct MemoryRegion {
         ++stats.allocation_count;
         stats.requested_bytes += requested;
         stats.occupied_bytes += range.size;
+        block->collection->occupied_bytes_by_tag[this->usage_tag] += range.size;
     }
 };
 void DestroyMemoryBlock(MemoryState* owner, MemoryBlock* block) {
@@ -626,6 +642,7 @@ void DropMemoryRegion(MemoryRegion* region) {
         --set->stats.allocation_count;
         set->stats.requested_bytes -= region->requested;
         set->stats.occupied_bytes -= region->range.size;
+        set->occupied_bytes_by_tag[region->usage_tag] -= region->range.size;
         if (block->ranges.counters().allocation_count == 0) {
             bool release_block = block->dedicated || ! block->reusable.load(Ordering::Relaxed);
             if (! release_block &&
@@ -1013,6 +1030,8 @@ public:
     // Safe to query during allocations while the allocator and device remain alive.
     // Uses one source for all device-local heaps. The fallback counts this allocator's blocks.
     auto device_local_memory_usage() const -> Option<DeviceLocalMemoryUsage>;
+    // Combines per-pool snapshots of allocator-owned device-local blocks and occupied ranges.
+    auto device_local_memory_breakdown() const -> Option<DeviceLocalMemoryBreakdown>;
     void trim() const {
         if (! state_) return;
         state_->visit_pools([](MemoryBlockSet& set) {
@@ -1152,6 +1171,24 @@ auto MemoryAllocator::device_local_memory_usage() const -> Option<DeviceLocalMem
         return Some(DeviceLocalMemoryUsage { usage, Some(budget), MemoryBudgetSource::Driver });
     return Some(
         DeviceLocalMemoryUsage { state_->device_local_block_bytes.load(Ordering::Relaxed) });
+}
+
+auto MemoryAllocator::device_local_memory_breakdown() const -> Option<DeviceLocalMemoryBreakdown> {
+    if (! state_) return None();
+    const auto& memory         = state_->memory;
+    bool        has_local_heap = false;
+    for (rstd::uint32_t i = 0; i < memory.memoryHeapCount; ++i)
+        has_local_heap |= (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+    if (! has_local_heap) return None();
+    DeviceLocalMemoryBreakdown result;
+    state_->visit_pools([&](const MemoryBlockSet& set) {
+        auto heap = memory.memoryTypes[set.info.memory_type].heapIndex;
+        if (! (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) return;
+        result.block_bytes += set.stats.block_bytes;
+        for (unsigned tag = 0; tag < memory_usage_tag_count; ++tag)
+            result.occupied_bytes_by_tag[tag] += set.occupied_bytes_by_tag[tag];
+    });
+    return Some(result);
 }
 
 auto MemoryAllocator::create_block(MemoryBlockSet& set, VkDeviceSize bytes, MemoryClass cls,
@@ -1409,7 +1446,7 @@ auto MemoryAllocator::allocate(const VkMemoryRequirements&          req,
             }
         }
         auto* region = NewMemoryObject<MemoryRegion>(
-            state_->metadata, state_, block, range, req.size, selection);
+            state_->metadata, state_, block, range, req.size, selection, request.usage_tag);
         if (! region) {
             if (request.persistent_mapping) UnmapMemoryBlock(block);
             rollback();

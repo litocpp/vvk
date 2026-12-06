@@ -630,6 +630,79 @@ TEST(Memory, DeviceLocalUsageIsUnavailableWithoutLocalHeap) {
     fake           = &context;
     auto allocator = MakeAllocator().unwrap_unchecked();
     EXPECT_TRUE(allocator.device_local_memory_usage().is_none());
+    EXPECT_TRUE(allocator.device_local_memory_breakdown().is_none());
+}
+TEST(Memory, DeviceLocalBreakdownFollowsAllocationLifetime) {
+    FakeMemory context;
+    fake                   = &context;
+    auto& memory           = context.topology;
+    memory.memoryHeapCount = 2;
+    memory.memoryHeaps[0]  = { context.heap_size, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    memory.memoryHeaps[1]  = { context.heap_size, 0 };
+    memory.memoryTypeCount = 2;
+    memory.memoryTypes[0]  = {
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0
+    };
+    memory.memoryTypes[1] = {
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1
+    };
+    auto                     allocator = MakeAllocator().unwrap();
+    const vvk::MemoryRequest local { .required  = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                     .usage_tag = 1 };
+    auto                     buffer = allocator.create_buffer(BufferInfo(), local).unwrap();
+    auto                     shared = buffer.allocation();
+    auto                     unspecified =
+        allocator.create_buffer(BufferInfo(), { .required = local.required }).unwrap();
+    auto invalid =
+        allocator.create_buffer(BufferInfo(), { .required = local.required, .usage_tag = 255 })
+            .unwrap();
+    auto dedicated =
+        allocator
+            .create_buffer(BufferInfo(),
+                           { .required = local.required, .dedicated = true, .usage_tag = 2 })
+            .unwrap();
+    auto host =
+        allocator
+            .create_buffer(BufferInfo(),
+                           { .required = VK_MEMORY_PROPERTY_HOST_CACHED_BIT, .usage_tag = 3 })
+            .unwrap();
+    auto pool = allocator.create_pool({ .memory_type = 0, .block_policy = { 256, 256 } }).unwrap();
+    auto pooled = pool.create_buffer(BufferInfo(), { .usage_tag = 4 }).unwrap();
+
+    const auto shared_bytes    = shared.info().occupied_size;
+    const auto dedicated_bytes = dedicated.allocation().info().occupied_size;
+    auto       report          = allocator.device_local_memory_breakdown().unwrap();
+    EXPECT_EQ(report.block_bytes, 1024u + 256u + dedicated_bytes);
+    EXPECT_GT(shared_bytes, shared.info().size);
+    EXPECT_EQ(report.occupied_bytes_by_tag[0],
+              unspecified.allocation().info().occupied_size +
+                  invalid.allocation().info().occupied_size);
+    EXPECT_EQ(report.occupied_bytes_by_tag[1], shared_bytes);
+    EXPECT_EQ(report.occupied_bytes_by_tag[2], dedicated_bytes);
+    EXPECT_EQ(report.occupied_bytes_by_tag[3], 0u);
+    EXPECT_EQ(report.occupied_bytes_by_tag[4], pooled.allocation().info().occupied_size);
+
+    context.fail_bind = true;
+    EXPECT_TRUE(
+        allocator.create_buffer(BufferInfo(), { .required = local.required, .usage_tag = 5 })
+            .is_err());
+    context.fail_bind = false;
+    EXPECT_EQ(allocator.device_local_memory_breakdown()->occupied_bytes_by_tag[5], 0u);
+    buffer.reset();
+    EXPECT_EQ(allocator.device_local_memory_breakdown()->occupied_bytes_by_tag[1], shared_bytes);
+    shared.reset();
+    EXPECT_EQ(allocator.device_local_memory_breakdown()->occupied_bytes_by_tag[1], 0u);
+    dedicated.reset();
+    EXPECT_EQ(allocator.device_local_memory_breakdown()->occupied_bytes_by_tag[2], 0u);
+    EXPECT_EQ(allocator.device_local_memory_breakdown()->block_bytes, 1024u + 256u);
+    unspecified.reset();
+    invalid.reset();
+    pooled.reset();
+    report = allocator.device_local_memory_breakdown().unwrap();
+    EXPECT_EQ(report.block_bytes, 1024u + 256u);
+    for (auto occupied : report.occupied_bytes_by_tag) EXPECT_EQ(occupied, 0u);
+    allocator.trim();
+    EXPECT_EQ(allocator.device_local_memory_breakdown()->block_bytes, 0u);
 }
 TEST(Memory, SubmissionLeaseNeedsEveryCompletionSource) {
     FakeMemory context;
