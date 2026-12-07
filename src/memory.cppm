@@ -697,6 +697,17 @@ public:
         if (region_) region_->refs.fetch_add(1, Ordering::Relaxed);
         return MemoryAllocation(region_);
     }
+    void set_usage_tag(MemoryUsageTag tag) const {
+        if (! region_) return;
+        if (tag >= memory_usage_tag_count) tag = {};
+        auto& set      = *region_->block->collection;
+        auto  guard    = set.mutex.lock().unwrap();
+        auto& previous = region_->usage_tag;
+        if (previous == tag) return;
+        set.occupied_bytes_by_tag[previous] -= region_->range.size;
+        set.occupied_bytes_by_tag[tag] += region_->range.size;
+        previous = tag;
+    }
     auto info() const noexcept -> MemoryInfo {
         if (! region_) return {};
         const auto* block = region_->block;
