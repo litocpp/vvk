@@ -112,11 +112,11 @@ TEST(DescriptorRecycler, ReusesRetiredSetsWithoutAliasingCheckedOutBatches) {
     EXPECT_EQ(state.allocates, 3u);
 }
 
-TEST(DescriptorRecycler, KeysIncludeLayoutIdentityAndGeneration) {
+TEST(DescriptorRecycler, KeysIncludeLayoutIdentityGenerationAndWriteMask) {
     state = {};
     DescriptorRecycler         recycler;
     DescriptorAllocationCounts counts;
-    VkDescriptorSet            one {}, two {}, three {}, out {};
+    VkDescriptorSet            one {}, two {}, three {}, four {}, out {};
     auto                       a = recycler.acquire(device, dispatch, demand);
     ASSERT_EQ(a.allocate(key, one, counts), VK_SUCCESS);
     recycler.release(rstd::move(a), true);
@@ -124,11 +124,14 @@ TEST(DescriptorRecycler, KeysIncludeLayoutIdentityAndGeneration) {
     auto                   b = recycler.acquire(device, dispatch, demand);
     const DescriptorSetKey new_generation { key.layout, key.index, key.generation + 1 };
     const DescriptorSetKey new_index { key.layout, key.index + 1, key.generation };
+    const DescriptorSetKey sparse { key.layout, key.index, key.generation, 0x12 };
     ASSERT_EQ(b.allocate(new_generation, two, counts), VK_SUCCESS);
     ASSERT_EQ(b.allocate(new_index, three, counts), VK_SUCCESS);
+    ASSERT_EQ(b.allocate(sparse, four, counts), VK_SUCCESS);
     EXPECT_NE(one, two);
     EXPECT_NE(one, three);
     EXPECT_NE(two, three);
+    EXPECT_NE(one, four);
     recycler.release(rstd::move(b), true);
 
     auto c = recycler.acquire(device, dispatch, demand);
@@ -136,8 +139,10 @@ TEST(DescriptorRecycler, KeysIncludeLayoutIdentityAndGeneration) {
     EXPECT_EQ(out, two);
     ASSERT_EQ(c.allocate(new_index, out, counts), VK_SUCCESS);
     EXPECT_EQ(out, three);
+    ASSERT_EQ(c.allocate(sparse, out, counts), VK_SUCCESS);
+    EXPECT_EQ(out, four);
     EXPECT_EQ(counts.pools, 1u);
-    EXPECT_EQ(counts.sets, 3u);
+    EXPECT_EQ(counts.sets, 4u);
 }
 
 TEST(DescriptorRecycler, OwnsDemandAndMatchesCapacityByType) {
