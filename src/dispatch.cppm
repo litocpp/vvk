@@ -252,6 +252,7 @@ struct DeviceDispatch {
     PFN_vkGetSwapchainImagesKHR                  vkGetSwapchainImagesKHR {};
     PFN_vkQueuePresentKHR                        vkQueuePresentKHR {};
     PFN_vkGetDeviceProcAddr                      vkGetDeviceProcAddr {};
+    Option<VkAllocationCallbacks>                host_allocator;
 };
 
 auto LoadGlobal(PFN_vkGetInstanceProcAddr) -> Result<GlobalDispatch, DispatchError>;

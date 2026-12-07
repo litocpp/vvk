@@ -2,6 +2,7 @@ export module vvk;
 
 export import :ffi.vulkan;
 export import :handle;
+export import :host_allocator;
 export import :dispatch;
 export import :objects;
 export import :completion;

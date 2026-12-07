@@ -48,7 +48,7 @@ struct VulkanMemoryTest {
         return VK_FALSE;
     }
     bool initialize(unsigned api = VK_API_VERSION_1_1, bool format_list_extension = false,
-                    bool address = false) {
+                    bool address = false, const VkAllocationCallbacks* host_allocator = nullptr) {
         auto opened = vvk::VulkanLoader::Open();
         if (opened.is_err()) {
             auto error  = opened.unwrap_err_unchecked();
@@ -205,7 +205,7 @@ struct VulkanMemoryTest {
             device_info.pNext                                 = &address_features;
         }
         auto created =
-            vvk::Device::Create(device_owner, gpu, instance_dispatch, device_info, device_dispatch);
+            vvk::Device::Create(device_owner, gpu, instance_dispatch, device_info, device_dispatch, host_allocator);
         if (created.is_err()) {
             auto error = created.unwrap_err_unchecked();
             rstd::io::eprint("vvk device failed: command={}, result={}\n",
@@ -281,6 +281,19 @@ void TransferBarrier(const vvk::DeviceDispatch& dispatch, VkCommandBuffer comman
         command, VK_PIPELINE_STAGE_TRANSFER_BIT, stage, 0, 0, nullptr, 1, &barrier, 0, nullptr);
 }
 } // namespace
+
+TEST(MemoryVulkan, SelectedDeviceUsesHostAllocator) {
+    auto mapping = rstd::sync::Arc<rstd::alloc::VirtualMemoryAllocator>::make();
+    vvk::HostAllocator allocator(rstd::alloc::SharedAllocator::make(mapping.clone()));
+    const auto callbacks = allocator.callbacks();
+    VulkanMemoryTest context;
+    const bool initialized = context.initialize(VK_API_VERSION_1_1, false, false, &callbacks);
+    if (context.unavailable)
+        GTEST_SKIP() << "No Vulkan loader, ICD, or Vulkan 1.1 graphics device available";
+    ASSERT_TRUE(initialized);
+    EXPECT_TRUE(mapping->statistics().mapped_bytes > usize());
+    EXPECT_EQ(context.errors, 0u);
+}
 
 TEST(MemoryVulkan, UploadSlicesAndSubmissionLifetime) {
     VulkanMemoryTest context;

@@ -19,7 +19,7 @@ void Destroy(VkInstance instance, const InstanceDispatch& dld) noexcept {
 }
 
 void Destroy(VkDevice device, const DeviceDispatch& dld) noexcept {
-    dld.vkDestroyDevice(device, nullptr);
+    dld.vkDestroyDevice(device, dld.host_allocator ? &*dld.host_allocator : nullptr);
 }
 
 void Destroy(VkInstance Instance, VkDebugUtilsMessengerEXT handle,
@@ -155,7 +155,8 @@ DebugUtilsMessenger Instance::CreateDebugUtilsMessenger(
     return DebugUtilsMessenger(object, handle, *dld);
 }
 auto Device::Create(Device& output, VkPhysicalDevice physical, const InstanceDispatch& parent,
-                    const VkDeviceCreateInfo& info, DeviceDispatch& dispatch)
+                    const VkDeviceCreateInfo& info, DeviceDispatch& dispatch,
+                    const VkAllocationCallbacks* allocator)
     -> Result<empty, DispatchError> {
     if (output || dispatch.device || ! physical || ! parent.instance || ! parent.vkCreateDevice ||
         ! parent.vkGetDeviceProcAddr || ! parent.vkGetPhysicalDeviceProperties)
@@ -165,7 +166,7 @@ auto Device::Create(Device& output, VkPhysicalDevice physical, const InstanceDis
     auto parsed = ParseDeviceCapabilities(info, parent.capabilities, properties.apiVersion);
     if (parsed.is_err()) return Err(parsed.unwrap_err_unchecked());
     VkDevice device {};
-    auto     result = parent.vkCreateDevice(physical, &info, nullptr, &device);
+    auto     result = parent.vkCreateDevice(physical, &info, allocator, &device);
     if (result != VK_SUCCESS)
         return Err(DispatchError {
             DispatchErrorKind::Vulkan, DispatchStage::Device, "vkCreateDevice", result });
@@ -175,12 +176,13 @@ auto Device::Create(Device& output, VkPhysicalDevice physical, const InstanceDis
         auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(
             parent.vkGetDeviceProcAddr(device, "vkDestroyDevice"));
         if (destroy)
-            destroy(device, nullptr);
+            destroy(device, allocator);
         else
             error.unowned_device = device;
         return Err(error);
     }
     dispatch = loaded.unwrap_unchecked();
+    if (allocator) dispatch.host_allocator = Some(VkAllocationCallbacks(*allocator));
     output   = Device(device, dispatch);
     return Ok(empty {});
 }

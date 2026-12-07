@@ -25,6 +25,16 @@ struct ResolverState {
     VkDevice                expected_device { Fake<VkDevice>(11) };
     VkResult                create_result { VK_SUCCESS };
     VkInstanceCreateFlags   instance_flags {};
+    const VkAllocationCallbacks* expected_allocator {};
+    void check_allocator(const VkAllocationCallbacks* allocator) const {
+        if (! expected_allocator) {
+            EXPECT_EQ(allocator, nullptr);
+            return;
+        }
+        ASSERT_NE(allocator, nullptr);
+        EXPECT_EQ(allocator->pUserData, expected_allocator->pUserData);
+        EXPECT_EQ(allocator->pfnFree, expected_allocator->pfnFree);
+    }
     bool                    queried(const char* name) const {
         for (unsigned i = 0; i < query_count; ++i)
             if ((rstd::ffi::CStr::from_ptr(queries[i]).to_bytes() ==
@@ -53,22 +63,26 @@ void VKAPI_CALL DestroyCommandPool(VkDevice device, VkCommandPool pool,
     EXPECT_EQ(pool, Fake<VkCommandPool>(77));
     ++state.pool_destroyed;
 }
-VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks*,
+VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks* allocator,
                                    VkInstance*                 out) {
+    state.check_allocator(allocator);
     state.instance_flags = info->flags;
     if (state.create_result == VK_SUCCESS) *out = state.expected_instance;
     return state.create_result;
 }
-void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocationCallbacks*) {
+void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) {
+    state.check_allocator(allocator);
     EXPECT_EQ(instance, state.expected_instance);
     ++state.instance_destroyed;
 }
 VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo*,
-                                 const VkAllocationCallbacks*, VkDevice* out) {
+                                 const VkAllocationCallbacks* allocator, VkDevice* out) {
+    state.check_allocator(allocator);
     if (state.create_result == VK_SUCCESS) *out = state.expected_device;
     return state.create_result;
 }
-void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks*) {
+void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+    state.check_allocator(allocator);
     EXPECT_EQ(device, state.expected_device);
     ++state.device_destroyed;
 }
@@ -215,6 +229,29 @@ auto Parent() -> vvk::InstanceDispatch {
         .unwrap_unchecked();
 }
 } // namespace
+
+TEST(HostAllocator, PreservesAlignmentAndAllocationOnFailedReallocation) {
+    using rstd::alloc::SharedAllocator;
+    using rstd::alloc::VirtualMemoryAllocator;
+    auto mapping = rstd::sync::Arc<VirtualMemoryAllocator>::make();
+    vvk::HostAllocator allocator(SharedAllocator::make(mapping.clone()));
+    const auto callbacks = allocator.callbacks();
+    constexpr auto scope = VK_SYSTEM_ALLOCATION_SCOPE_DEVICE;
+    auto* value = static_cast<unsigned char*>(callbacks.pfnAllocation(callbacks.pUserData, 16, 8192, scope));
+    ASSERT_NE(value, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(value) % 8192, 0u);
+    EXPECT_TRUE(mapping->statistics().mapped_bytes > usize());
+    value[0] = 42;
+    EXPECT_EQ(callbacks.pfnReallocation(callbacks.pUserData, value, usize::MAX.to_primitive(), 8192, scope),
+              nullptr);
+    EXPECT_EQ(value[0], 42u);
+    auto* larger = static_cast<unsigned char*>(callbacks.pfnReallocation(callbacks.pUserData, value, 32, 8192, scope));
+    ASSERT_NE(larger, nullptr);
+    EXPECT_EQ(larger[0], 42u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(larger) % 8192, 0u);
+    EXPECT_EQ(callbacks.pfnReallocation(callbacks.pUserData, larger, 0, 8192, scope), nullptr);
+    EXPECT_EQ(mapping->statistics().mapped_bytes, usize());
+}
 
 TEST(Dispatch, RequiredCommandsAndDomains) {
     state = {};
@@ -372,6 +409,8 @@ TEST(Dispatch, IndependentDevices) {
 
 TEST(Dispatch, CreationRollbackAndApiErrors) {
     state                        = {};
+    vvk::HostAllocator allocator(rstd::alloc::SharedAllocator {});
+    const auto callbacks = allocator.callbacks();
     auto                  global = vvk::LoadGlobal(InstanceResolver).unwrap_unchecked();
     VkApplicationInfo     app;
     auto                  info = InstanceInfo(app);
@@ -399,9 +438,10 @@ TEST(Dispatch, CreationRollbackAndApiErrors) {
     vvk::DeviceDispatch table;
     vvk::Device         device;
     VkDeviceCreateInfo  device_info { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    state.expected_allocator = &callbacks;
     state.missing = "vkCreateBuffer";
     auto device_failed =
-        vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table);
+        vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table, &callbacks);
     ASSERT_TRUE(device_failed.is_err());
     EXPECT_EQ(state.device_destroyed, 1u);
     EXPECT_FALSE(bool(device));
@@ -410,16 +450,17 @@ TEST(Dispatch, CreationRollbackAndApiErrors) {
     state.missing       = nullptr;
     state.create_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto device_api =
-        vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table);
+        vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table, &callbacks);
     ASSERT_TRUE(device_api.is_err());
     EXPECT_EQ(device_api.unwrap_err_unchecked().api_result, VK_ERROR_OUT_OF_DEVICE_MEMORY);
     EXPECT_EQ(state.device_destroyed, 1u);
     state.create_result = VK_SUCCESS;
     ASSERT_TRUE(
-        vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table).is_ok());
-    EXPECT_TRUE(vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table)
+        vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table, &callbacks).is_ok());
+    EXPECT_TRUE(vvk::Device::Create(device, Fake<VkPhysicalDevice>(3), parent, device_info, table, &callbacks)
                     .is_err());
     device.reset();
+    state.expected_allocator = nullptr;
     instance.reset();
     EXPECT_EQ(state.device_destroyed, 2u);
     EXPECT_EQ(state.instance_destroyed, 2u);
