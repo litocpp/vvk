@@ -47,7 +47,7 @@ struct DescriptorSetKey {
     rstd::uint64_t        index {};
     rstd::uint64_t        generation {};
     // Sparse writes must share a key only when they initialize the same bindings.
-    rstd::uint64_t        write_mask {};
+    rstd::uint64_t write_mask {};
 
     auto operator==(const DescriptorSetKey&) const noexcept -> bool = default;
 };

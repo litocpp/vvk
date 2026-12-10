@@ -204,8 +204,8 @@ struct VulkanMemoryTest {
             address_features.bufferDeviceAddressMultiDevice   = VK_FALSE;
             device_info.pNext                                 = &address_features;
         }
-        auto created =
-            vvk::Device::Create(device_owner, gpu, instance_dispatch, device_info, device_dispatch, host_allocator);
+        auto created = vvk::Device::Create(
+            device_owner, gpu, instance_dispatch, device_info, device_dispatch, host_allocator);
         if (created.is_err()) {
             auto error = created.unwrap_err_unchecked();
             rstd::io::eprint("vvk device failed: command={}, result={}\n",
@@ -283,10 +283,10 @@ void TransferBarrier(const vvk::DeviceDispatch& dispatch, VkCommandBuffer comman
 } // namespace
 
 TEST(MemoryVulkan, SelectedDeviceUsesHostAllocator) {
-    auto mapping = rstd::sync::Arc<rstd::alloc::VirtualMemoryAllocator>::make();
+    auto               mapping = rstd::sync::Arc<rstd::alloc::VirtualMemoryAllocator>::make();
     vvk::HostAllocator allocator(rstd::alloc::SharedAllocator::make(mapping.clone()));
-    const auto callbacks = allocator.callbacks();
-    VulkanMemoryTest context;
+    const auto         callbacks = allocator.callbacks();
+    VulkanMemoryTest   context;
     const bool initialized = context.initialize(VK_API_VERSION_1_1, false, false, &callbacks);
     if (context.unavailable)
         GTEST_SKIP() << "No Vulkan loader, ICD, or Vulkan 1.1 graphics device available";

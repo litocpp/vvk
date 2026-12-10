@@ -12,17 +12,17 @@ class HostAllocator {
     struct Header;
     rstd::alloc::SharedAllocator allocator_;
 
-    static auto header(void* memory) noexcept -> Header&;
-    void release(Header& allocation) noexcept;
+    static auto                        header(void* memory) noexcept -> Header&;
+    void                               release(Header& allocation) noexcept;
     static VKAPI_ATTR void* VKAPI_CALL allocate(void*, rstd::size_t, rstd::size_t,
                                                 VkSystemAllocationScope) noexcept;
     static VKAPI_ATTR void* VKAPI_CALL reallocate(void*, void*, rstd::size_t, rstd::size_t,
                                                   VkSystemAllocationScope) noexcept;
-    static VKAPI_ATTR void VKAPI_CALL free(void*, void*) noexcept;
+    static VKAPI_ATTR void VKAPI_CALL  free(void*, void*) noexcept;
 
 public:
     explicit HostAllocator(rstd::alloc::SharedAllocator allocator);
-    HostAllocator(const HostAllocator&) = delete;
+    HostAllocator(const HostAllocator&)                    = delete;
     auto operator=(const HostAllocator&) -> HostAllocator& = delete;
 
     auto callbacks() noexcept -> VkAllocationCallbacks;

@@ -219,7 +219,8 @@ class Device : public Handle<VkDevice, NoOwner, DeviceDispatch> {
 public:
     static auto Create(Device&, VkPhysicalDevice, const InstanceDispatch&,
                        const VkDeviceCreateInfo&, DeviceDispatch&,
-                       const VkAllocationCallbacks* allocator = nullptr) -> Result<empty, DispatchError>;
+                       const VkAllocationCallbacks* allocator = nullptr)
+        -> Result<empty, DispatchError>;
 
     VkResult WriteResourceDescriptorsEXT(slice<VkResourceDescriptorInfoEXT> resources,
                                          slice<VkHostAddressRangeEXT> destinations) const noexcept {

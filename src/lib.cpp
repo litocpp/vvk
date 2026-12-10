@@ -156,8 +156,7 @@ DebugUtilsMessenger Instance::CreateDebugUtilsMessenger(
 }
 auto Device::Create(Device& output, VkPhysicalDevice physical, const InstanceDispatch& parent,
                     const VkDeviceCreateInfo& info, DeviceDispatch& dispatch,
-                    const VkAllocationCallbacks* allocator)
-    -> Result<empty, DispatchError> {
+                    const VkAllocationCallbacks* allocator) -> Result<empty, DispatchError> {
     if (output || dispatch.device || ! physical || ! parent.instance || ! parent.vkCreateDevice ||
         ! parent.vkGetDeviceProcAddr || ! parent.vkGetPhysicalDeviceProperties)
         return Err(DispatchError { DispatchErrorKind::InvalidInput, DispatchStage::Device });
@@ -183,7 +182,7 @@ auto Device::Create(Device& output, VkPhysicalDevice physical, const InstanceDis
     }
     dispatch = loaded.unwrap_unchecked();
     if (allocator) dispatch.host_allocator = Some(VkAllocationCallbacks(*allocator));
-    output   = Device(device, dispatch);
+    output = Device(device, dispatch);
     return Ok(empty {});
 }
 
