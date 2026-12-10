@@ -13,7 +13,7 @@ archive = "vvk"
 public-include-directories = ["include"]
 
 [dependencies.rstd-std]
-version = "0.1.15"
+version = "0.1.17"
 pub = true
 
 [dependencies.rstd-dlopn]

@@ -2235,6 +2235,53 @@ TEST(MemoryPool, AllocationMetadataRollbackPreservesLiveResources) {
     }
     EXPECT_TRUE(succeeded);
 }
+TEST(MemoryPool, RegionSlotsReuseAndTrimPreserveLiveMappings) {
+    FakeMemory context;
+    fake = &context;
+    MemoryFailMetadata metadata;
+    {
+        auto allocator     = MakeAllocator(alloc::allocator_ref(metadata)).unwrap_unchecked();
+        auto info          = PoolInfo();
+        info.block_policy  = { 8192, 8192, 0, false };
+        info.min_blocks    = 1;
+        auto       pool    = allocator.create_pool(info).unwrap_unchecked();
+        auto       kept    = pool.create_buffer(BufferInfo(64)).unwrap_unchecked();
+        auto       lease   = kept.allocation();
+        const auto offset  = lease.info().offset;
+        auto       mapping = lease.map().unwrap_unchecked();
+        auto*      data    = static_cast<unsigned char*>(mapping.data());
+        *data              = 53;
+
+        vvk::MemoryAllocation regions[64];
+        for (auto& region : regions) {
+            auto buffer = pool.create_buffer(BufferInfo(64)).unwrap_unchecked();
+            region      = buffer.allocation();
+        }
+        EXPECT_EQ(pool.statistics().allocation_count, 65u);
+        EXPECT_EQ(pool.statistics().block_count, 1u);
+        EXPECT_EQ(lease.info().offset, offset);
+        for (auto& region : regions) region.reset();
+
+        // The warmed range allocator and region storage need no new allocation.
+        metadata.remaining = 1;
+        {
+            auto reused = pool.create_buffer(BufferInfo(64));
+            ASSERT_TRUE(reused.is_ok());
+            EXPECT_EQ(metadata.remaining, 0);
+        }
+        metadata.remaining  = -1;
+        const auto retained = metadata.live;
+        pool.trim();
+        EXPECT_LT(metadata.live, retained);
+        EXPECT_EQ(pool.statistics().block_count, 1u);
+        EXPECT_EQ(pool.statistics().allocation_count, 1u);
+        EXPECT_EQ(lease.info().offset, offset);
+        EXPECT_EQ(*data, 53u);
+    }
+    EXPECT_EQ(metadata.live, 0);
+    EXPECT_EQ(fake->allocations, fake->frees);
+    EXPECT_EQ(fake->maps, fake->unmaps);
+}
 TEST(MemoryPool, ReservedByteOverflowIsRejected) {
     FakeMemory context;
     fake            = &context;

@@ -435,8 +435,23 @@ struct MemoryBlock {
         if (! reusable.load(Ordering::Relaxed)) reusable.store(true, Ordering::Relaxed);
     }
 };
+struct MemoryRegion {
+    MemoryState*           owner;
+    MemoryBlock*           block;
+    alloc::RangeAllocation range;
+    VkDeviceSize           requested;
+    MemorySelectionInfo    selection;
+    Atomic<rstd::size_t>   refs { 1 };
+    MemoryUsageTag         usage_tag;
+    bool                   persistent;
+
+    MemoryRegion(MemoryState* owner, MemoryBlock* block, alloc::RangeAllocation range,
+                 VkDeviceSize requested, MemorySelectionInfo selection, MemoryUsageTag usage_tag,
+                 bool persistent);
+};
 struct MemoryBlockSet {
-    using Blocks = alloc::vec::Vec<MemoryBlock*, MemoryMetadata>;
+    using Blocks  = alloc::vec::Vec<MemoryBlock*, MemoryMetadata>;
+    using Regions = alloc::collections::Hive<MemoryRegion, MemoryMetadata>;
     MemoryState*         owner {};
     MemoryPoolCreateInfo info {};
     bool                 explicit_pool {};
@@ -444,11 +459,18 @@ struct MemoryBlockSet {
     MemoryBlockSet*      next {};
     Mutex<empty>         mutex;
     Blocks               blocks;
+    Regions              regions;
     MemoryPoolStatistics stats {};
     VkDeviceSize         occupied_bytes_by_tag[memory_usage_tag_count] {};
-    MemoryBlockSet(): blocks(Blocks::new_in(alloc::allocator_ref(alloc::GLOBAL))) {}
+    MemoryBlockSet()
+        : blocks(Blocks::new_in(alloc::allocator_ref(alloc::GLOBAL))),
+          regions(Regions::make_in(alloc::allocator_ref(alloc::GLOBAL))) {}
     MemoryBlockSet(MemoryState* owner, MemoryMetadata metadata, MemoryPoolCreateInfo info)
-        : owner(owner), info(info), explicit_pool(true), blocks(Blocks::new_in(metadata)) {}
+        : owner(owner),
+          info(info),
+          explicit_pool(true),
+          blocks(Blocks::new_in(metadata)),
+          regions(Regions::make_in(metadata)) {}
 };
 struct DeviceBlockAccounting {
     u128           bytes[VK_MAX_MEMORY_HEAPS] {};
@@ -528,34 +550,26 @@ void CompleteDeviceBlock(MemoryState& owner, rstd::uint32_t heap, VkDeviceSize b
         owner.device_local_block_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 }
-struct MemoryRegion {
-    MemoryState*           owner;
-    MemoryBlock*           block;
-    alloc::RangeAllocation range;
-    VkDeviceSize           requested;
-    MemorySelectionInfo    selection;
-    Atomic<rstd::size_t>   refs { 1 };
-    MemoryUsageTag         usage_tag;
-    bool                   persistent {};
-    MemoryRegion(MemoryState* owner, MemoryBlock* block, alloc::RangeAllocation range,
-                 VkDeviceSize requested, MemorySelectionInfo selection, MemoryUsageTag usage_tag)
-        : owner(owner),
-          block(block),
-          range(range),
-          requested(requested),
-          selection(selection),
-          usage_tag(usage_tag < memory_usage_tag_count ? usage_tag : MemoryUsageTag {}) {
-        if (block->collection->explicit_pool)
-            block->collection->refs.fetch_add(1, Ordering::Relaxed);
-        else
-            owner->refs.fetch_add(1, Ordering::Relaxed);
-        auto& stats = block->collection->stats;
-        ++stats.allocation_count;
-        stats.requested_bytes += requested;
-        stats.occupied_bytes += range.size;
-        block->collection->occupied_bytes_by_tag[this->usage_tag] += range.size;
-    }
-};
+MemoryRegion::MemoryRegion(MemoryState* owner, MemoryBlock* block, alloc::RangeAllocation range,
+                           VkDeviceSize requested, MemorySelectionInfo selection,
+                           MemoryUsageTag usage_tag, bool persistent)
+    : owner(owner),
+      block(block),
+      range(range),
+      requested(requested),
+      selection(selection),
+      usage_tag(usage_tag < memory_usage_tag_count ? usage_tag : MemoryUsageTag {}),
+      persistent(persistent) {
+    auto& set = *block->collection;
+    if (set.explicit_pool)
+        set.refs.fetch_add(1, Ordering::Relaxed);
+    else
+        owner->refs.fetch_add(1, Ordering::Relaxed);
+    ++set.stats.allocation_count;
+    set.stats.requested_bytes += requested;
+    set.stats.occupied_bytes += range.size;
+    set.occupied_bytes_by_tag[this->usage_tag] += range.size;
+}
 void DestroyMemoryBlock(MemoryState* owner, MemoryBlock* block) {
     auto* set = block->collection;
     for (usize i {}; i < set->blocks.len(); ++i)
@@ -610,6 +624,7 @@ void TrimMemoryBlockSet(MemoryBlockSet* set) {
         else
             ++i;
     }
+    set->regions.trim_capacity();
 }
 void UnmapMemoryBlock(MemoryBlock* block) {
     auto mapping = block->mapping.lock().unwrap();
@@ -630,7 +645,7 @@ auto MapMemoryBlock(MemoryBlock* block) -> Result<void*, VkResult> {
     ++mapping->count;
     return Ok(mapping->pointer);
 }
-void DropMemoryRegion(MemoryRegion* region) {
+void DropMemoryRegion(MemoryRegion* region, MemoryBlockSet::Regions::Key key) {
     if (region->refs.fetch_sub(1, Ordering::AcqRel) != 1) return;
     auto* owner = region->owner;
     auto* block = region->block;
@@ -659,7 +674,7 @@ void DropMemoryRegion(MemoryRegion* region) {
             }
             if (release_block) DestroyMemoryBlock(owner, block);
         }
-        DeleteMemoryObject(owner->metadata, region);
+        set->regions.erase(key);
     }
     DropMemoryBlockSet(set);
 }
@@ -667,8 +682,10 @@ void DropMemoryRegion(MemoryRegion* region) {
 /// A memory lease preserves storage, not its bound buffer or image. Retain the
 /// resource lease until every submission using that resource has completed.
 export class MemoryAllocation {
-    MemoryRegion* region_ {};
-    explicit MemoryAllocation(MemoryRegion* region): region_(region) {}
+    MemoryRegion*                region_ {};
+    MemoryBlockSet::Regions::Key region_key_ {};
+    MemoryAllocation(MemoryRegion* region, MemoryBlockSet::Regions::Key key)
+        : region_(region), region_key_(key) {}
     friend class MemoryAllocator;
     friend class MemoryMapping;
 
@@ -677,25 +694,25 @@ public:
     MemoryAllocation(const MemoryAllocation&)            = delete;
     MemoryAllocation& operator=(const MemoryAllocation&) = delete;
     MemoryAllocation(MemoryAllocation&& other) noexcept
-        : region_(rstd::exchange(other.region_, nullptr)) {}
+        : region_(rstd::exchange(other.region_, nullptr)),
+          region_key_(rstd::exchange(other.region_key_, {})) {}
     MemoryAllocation& operator=(MemoryAllocation&& other) noexcept {
         if (this != &other) {
             reset();
-            region_ = rstd::exchange(other.region_, nullptr);
+            region_     = rstd::exchange(other.region_, nullptr);
+            region_key_ = rstd::exchange(other.region_key_, {});
         }
         return *this;
     }
     ~MemoryAllocation() { reset(); }
     void reset() {
-        if (region_) {
-            DropMemoryRegion(region_);
-            region_ = nullptr;
-        }
+        if (region_)
+            DropMemoryRegion(rstd::exchange(region_, nullptr), rstd::exchange(region_key_, {}));
     }
     bool             valid() const noexcept { return region_ != nullptr; }
     MemoryAllocation clone() const {
         if (region_) region_->refs.fetch_add(1, Ordering::Relaxed);
-        return MemoryAllocation(region_);
+        return MemoryAllocation(region_, region_key_);
     }
     void set_usage_tag(MemoryUsageTag tag) const {
         if (! region_) return;
@@ -1026,6 +1043,7 @@ public:
             set.owner            = state;
             set.info.memory_type = i;
             set.blocks           = MemoryBlockSet::Blocks::new_in(metadata);
+            set.regions          = MemoryBlockSet::Regions::make_in(metadata);
         }
         return Ok(MemoryAllocator(state));
     }
@@ -1456,15 +1474,21 @@ auto MemoryAllocator::allocate(const VkMemoryRequirements&          req,
                 return traced(ApiMemoryError(mapped.unwrap_err_unchecked()));
             }
         }
-        auto* region = NewMemoryObject<MemoryRegion>(
-            state_->metadata, state_, block, range, req.size, selection, request.usage_tag);
-        if (! region) {
+        auto inserted = set.regions.try_emplace(state_,
+                                                block,
+                                                range,
+                                                req.size,
+                                                selection,
+                                                request.usage_tag,
+                                                request.persistent_mapping);
+        if (inserted.is_err()) {
             if (request.persistent_mapping) UnmapMemoryBlock(block);
             rollback();
             return traced(HostMemoryError());
         }
-        region->persistent = request.persistent_mapping;
-        return Ok(MemoryAllocation(region));
+        const auto key    = inserted.unwrap_unchecked();
+        auto       region = set.regions.get_mut(key).unwrap_unchecked();
+        return Ok(MemoryAllocation(region.as_mut_ptr().as_raw_ptr(), key));
     }
     return traced(last);
 }
