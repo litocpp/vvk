@@ -15,7 +15,7 @@ export namespace vvk
 /// Allocators synchronize shared state across calls and their resource leases.
 /// Moving or resetting the same handle, access to overlapping mapped ranges, and GPU use
 /// still require synchronization by the caller. Dispatch callbacks must support concurrent
-/// calls and must not reenter the allocator. The device and thread-safe metadata allocator
+/// calls and must not reenter the allocator. The device and any borrowed metadata allocator
 /// must outlive the allocator and its handles.
 struct MemoryDispatch {
     PFN_vkGetPhysicalDeviceProperties        properties {};
@@ -478,16 +478,17 @@ struct DeviceBlockAccounting {
     rstd::uint32_t count {};
 };
 struct MemoryState {
-    MemoryAllocatorCreateInfo        info;
-    MemoryMetadata                   metadata;
-    MemoryBlockSet                   defaults[VK_MAX_MEMORY_TYPES];
-    Mutex<MemoryBlockSet*>           pools { nullptr };
-    Mutex<DeviceBlockAccounting>     accounting;
-    VkPhysicalDeviceProperties       properties {};
-    VkPhysicalDeviceMemoryProperties memory {};
-    Atomic<VkDeviceSize>             device_local_block_bytes;
-    VkDeviceSize                     max_allocation_size { ~VkDeviceSize(0) };
-    Atomic<rstd::size_t>             refs { 1 };
+    MemoryAllocatorCreateInfo            info;
+    MemoryMetadata                       metadata;
+    Option<rstd::alloc::SharedAllocator> metadata_owner;
+    MemoryBlockSet                       defaults[VK_MAX_MEMORY_TYPES];
+    Mutex<MemoryBlockSet*>               pools { nullptr };
+    Mutex<DeviceBlockAccounting>         accounting;
+    VkPhysicalDeviceProperties           properties {};
+    VkPhysicalDeviceMemoryProperties     memory {};
+    Atomic<VkDeviceSize>                 device_local_block_bytes;
+    VkDeviceSize                         max_allocation_size { ~VkDeviceSize(0) };
+    Atomic<rstd::size_t>                 refs { 1 };
     explicit MemoryState(MemoryAllocatorCreateInfo info, MemoryMetadata metadata)
         : info(info), metadata(metadata) {}
 
@@ -596,6 +597,7 @@ void DropMemoryState(MemoryState* owner) {
     const auto metadata = owner->metadata;
     for (auto& set : owner->defaults)
         while (! set.blocks.is_empty()) DestroyMemoryBlock(owner, set.blocks[usize(0)]);
+    [[maybe_unused]] auto keep_allocator = rstd::move(owner->metadata_owner);
     DeleteMemoryObject(metadata, owner);
 }
 void DropMemoryBlockSet(MemoryBlockSet* set) {
@@ -1046,6 +1048,19 @@ public:
             set.regions          = MemoryBlockSet::Regions::make_in(metadata);
         }
         return Ok(MemoryAllocator(state));
+    }
+    static auto CreateOwned(VkPhysicalDevice physical, const InstanceDispatch& instance,
+                            const DeviceDispatch& device, rstd::alloc::SharedAllocator metadata,
+                            MemoryBlockPolicy policy = {}) -> Result<MemoryAllocator, MemoryError> {
+        auto result = Create(physical, instance, device, policy, metadata.as_ref());
+        if (result) result->state_->metadata_owner = Some(rstd::move(metadata));
+        return result;
+    }
+    static auto CreateOwned(MemoryAllocatorCreateInfo info, rstd::alloc::SharedAllocator metadata)
+        -> Result<MemoryAllocator, MemoryError> {
+        auto result = Create(info, metadata.as_ref());
+        if (result) result->state_->metadata_owner = Some(rstd::move(metadata));
+        return result;
     }
     // Create infos must satisfy Vulkan valid usage, including format compatibility.
     // Supported pNext data is borrowed only until the creation call returns.

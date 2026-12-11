@@ -330,35 +330,39 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL BufferAddress(VkDevice,
     EXPECT_TRUE(fake->blocks[index(buffer.memory)].flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT);
     return fake->zero_address ? 0 : VkDeviceAddress(index(buffer.memory)) * 65536 + buffer.offset;
 }
+auto MakeAllocatorInfo(bool                   format_list = false,
+                       vvk::MemoryBlockPolicy policy      = { 1024, 1024, 0, false },
+                       bool                   address = false) -> vvk::MemoryAllocatorCreateInfo {
+    vvk::MemoryDispatch dispatch { Properties,
+                                   MemoryProperties,
+                                   Allocate,
+                                   Free,
+                                   CreateBuffer,
+                                   DestroyBuffer,
+                                   CreateImage,
+                                   DestroyImage,
+                                   BufferRequirements,
+                                   ImageRequirements,
+                                   BindBuffer,
+                                   BindImage,
+                                   Map,
+                                   Unmap,
+                                   Flush,
+                                   Invalidate,
+                                   Properties2,
+                                   BufferAddress };
+    return { handle<VkPhysicalDevice>(1),
+             handle<VkDevice>(1),
+             policy,
+             true,
+             dispatch,
+             format_list,
+             address };
+}
 auto MakeAllocator(vvk::MemoryMetadata    metadata    = alloc::allocator_ref(alloc::GLOBAL),
                    bool                   format_list = false,
                    vvk::MemoryBlockPolicy policy = { 1024, 1024, 0, false }, bool address = false) {
-    vvk::MemoryDispatch            dispatch { Properties,
-                                              MemoryProperties,
-                                              Allocate,
-                                              Free,
-                                              CreateBuffer,
-                                              DestroyBuffer,
-                                              CreateImage,
-                                              DestroyImage,
-                                              BufferRequirements,
-                                              ImageRequirements,
-                                              BindBuffer,
-                                              BindImage,
-                                              Map,
-                                              Unmap,
-                                              Flush,
-                                              Invalidate,
-                                              Properties2,
-                                              BufferAddress };
-    vvk::MemoryAllocatorCreateInfo info { handle<VkPhysicalDevice>(1),
-                                          handle<VkDevice>(1),
-                                          policy,
-                                          true,
-                                          dispatch,
-                                          format_list,
-                                          address };
-    return vvk::MemoryAllocator::Create(info, metadata);
+    return vvk::MemoryAllocator::Create(MakeAllocatorInfo(format_list, policy, address), metadata);
 }
 auto BufferInfo(VkDeviceSize size = 73) -> VkBufferCreateInfo {
     return {
@@ -423,6 +427,24 @@ TEST(Memory, PoolsRequirementsAndDedicated) {
     }
     EXPECT_EQ(fake->allocations, fake->frees);
     EXPECT_EQ(fake->creates, fake->destroys);
+}
+TEST(Memory, OwnedMetadataLivesThroughLastResource) {
+    FakeMemory context;
+    fake = &context;
+    auto tracker =
+        rstd::alloc::SharedTrackingAllocator<rstd::alloc::VirtualMemoryAllocator>::make();
+    vvk::AllocatedBuffer buffer;
+    {
+        auto allocator =
+            vvk::MemoryAllocator::CreateOwned(MakeAllocatorInfo(),
+                                              rstd::alloc::SharedAllocator::make(tracker.clone()))
+                .unwrap();
+        buffer = allocator.create_buffer(BufferInfo()).unwrap();
+    }
+    EXPECT_TRUE(tracker.snapshot().live_bytes > u64());
+    buffer.reset();
+    EXPECT_EQ(tracker.snapshot().live_bytes, u64());
+    EXPECT_EQ(fake->allocations, fake->frees);
 }
 TEST(Memory, MappingAtomsAndLifetime) {
     FakeMemory context;
