@@ -1,3 +1,19 @@
+<release version="0.1.4" date="2026-12-11">
+  <description>
+    <ul>
+      <li>Report device-local memory usage.</li>
+      <li>Track GPU allocation usage by tag.</li>
+      <li>Allow updating the usage tag of a live MemoryAllocation.</li>
+      <li>Pass host allocation callbacks through Device.</li>
+      <li>Synchronize MemoryAllocator access.</li>
+      <li>Use separate locks for memory pools and blocks.</li>
+      <li>Store MemoryRegion in Hive.</li>
+      <li>Add DescriptorRecycler for reusing descriptor sets.</li>
+      <li>Add DescriptorLeaseAllocator to manage descriptor set lifetimes.</li>
+      <li>Include the write mask in descriptor recycling keys.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.3" date="2026-11-25">
   <description>
     <ul>
