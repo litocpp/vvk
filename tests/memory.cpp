@@ -389,8 +389,7 @@ struct MemoryFailMetadata {
 namespace rstd
 {
 template<>
-struct Impl<alloc::Allocator, ::MemoryFailMetadata>
-    : DefaultInImpl<alloc::Allocator, ::MemoryFailMetadata> {
+struct Impl<alloc::Allocator, ::MemoryFailMetadata> : ImplBase<::MemoryFailMetadata> {
     auto allocate(alloc::Layout layout) const -> Result<alloc::Allocation, alloc::AllocError> {
         auto& s = const_cast<::MemoryFailMetadata&>(this->self());
         if (s.remaining == 0) return Err(alloc::AllocError {});
