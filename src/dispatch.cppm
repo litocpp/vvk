@@ -139,6 +139,7 @@ struct DeviceDispatch {
     PFN_vkCmdCopyImage                           vkCmdCopyImage {};
     PFN_vkCmdCopyImageToBuffer                   vkCmdCopyImageToBuffer {};
     PFN_vkCmdDispatch                            vkCmdDispatch {};
+    PFN_vkCmdDispatchIndirect                    vkCmdDispatchIndirect {};
     PFN_vkCmdDraw                                vkCmdDraw {};
     PFN_vkCmdDrawIndexed                         vkCmdDrawIndexed {};
     PFN_vkCmdEndDebugUtilsLabelEXT               vkCmdEndDebugUtilsLabelEXT {};

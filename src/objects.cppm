@@ -506,6 +506,10 @@ public:
         dld->vkCmdDispatch(handle, x, y, z);
     }
 
+    void DispatchIndirect(VkBuffer buffer, VkDeviceSize offset) const noexcept {
+        dld->vkCmdDispatchIndirect(handle, buffer, offset);
+    }
+
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags, slice<VkMemoryBarrier> memory_barriers,
                          slice<VkBufferMemoryBarrier> buffer_barriers,

@@ -371,6 +371,7 @@ auto LoadDevice(const InstanceDispatch& parent, VkDevice device, DeviceCapabilit
     LOAD(vkCmdCopyImage);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkCmdDispatch);
+    LOAD(vkCmdDispatchIndirect);
     LOAD(vkCmdDraw);
     LOAD(vkCmdDrawIndexed);
     if (caps.debug_utils) {
