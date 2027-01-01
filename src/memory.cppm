@@ -779,6 +779,15 @@ public:
     ~MemoryMapping() { unmap(); }
     void*        data() const noexcept { return data_; }
     VkDeviceSize size() const noexcept { return size_; }
+    auto fill(u8 value, VkDeviceSize count, VkDeviceSize offset = 0) -> Result<empty, MemoryError> {
+        if (! data_ || offset > size_ || count > size_ - offset)
+            return Err(MemoryError { MemoryErrorKind::InvalidRequest });
+        if (count != 0) [[unsafe]] {
+            auto* start = static_cast<rstd::byte*>(data_) + offset;
+            rstd::mem::memset(start, value, usize(count));
+        }
+        return Ok(empty {});
+    }
 };
 
 auto MemoryAllocation::map(VkDeviceSize offset, VkDeviceSize size) const

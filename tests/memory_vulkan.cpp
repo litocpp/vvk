@@ -324,7 +324,10 @@ TEST(MemoryVulkan, UploadSlicesAndSubmissionLifetime) {
         auto write_result = stage_memory.map();
         ASSERT_TRUE(write_result.is_ok());
         auto write = write_result.unwrap_unchecked();
-        rstd::mem::memset(write.data(), u8(0), usize(4096));
+        EXPECT_TRUE(write.fill(u8(0), 1, write.size()).is_err());
+        EXPECT_TRUE(write.fill(u8(0), VK_WHOLE_SIZE, 1).is_err());
+        EXPECT_TRUE(write.fill(u8(0), 0, write.size()).is_ok());
+        ASSERT_TRUE(write.fill(u8(0), 4096).is_ok());
         alloc::RangeAllocator ranges(4096);
         const VkDeviceSize    atom          = context.properties.limits.nonCoherentAtomSize;
         const VkDeviceSize    alignment     = atom > 256 ? atom : 256;
@@ -860,7 +863,7 @@ TEST(MemoryVulkan, GrowingAllocatorChurnAndTrim) {
             auto mapped = memory.map();
             ASSERT_TRUE(mapped.is_ok());
             auto mapping = mapped.unwrap_unchecked();
-            rstd::mem::memset(mapping.data(), u8(i & 255), usize(4096));
+            ASSERT_TRUE(mapping.fill(u8(i & 255), 4096).is_ok());
             ASSERT_TRUE(memory.flush().is_ok());
         }
         for (auto& slot : slots) slot.reset();
