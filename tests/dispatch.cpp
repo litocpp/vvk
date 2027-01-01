@@ -230,6 +230,20 @@ auto Parent() -> vvk::InstanceDispatch {
 }
 } // namespace
 
+TEST(HostAllocator, ZeroSizeAllocationIsAlignedAndFreeable) {
+    using rstd::alloc::SharedAllocator;
+    using rstd::alloc::VirtualMemoryAllocator;
+    auto               mapping = rstd::sync::Arc<VirtualMemoryAllocator>::make();
+    vvk::HostAllocator allocator(SharedAllocator::make(mapping.clone()));
+    const auto         callbacks = allocator.callbacks();
+    constexpr auto     scope     = VK_SYSTEM_ALLOCATION_SCOPE_DEVICE;
+    auto*              value     = callbacks.pfnAllocation(callbacks.pUserData, 0, 8, scope);
+    ASSERT_NE(value, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(value) % 8, 0u);
+    callbacks.pfnFree(callbacks.pUserData, value);
+    EXPECT_EQ(mapping->statistics().mapped_bytes, usize());
+}
+
 TEST(HostAllocator, PreservesAlignmentAndAllocationOnFailedReallocation) {
     using rstd::alloc::SharedAllocator;
     using rstd::alloc::VirtualMemoryAllocator;

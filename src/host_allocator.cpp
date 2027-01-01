@@ -32,7 +32,8 @@ void HostAllocator::release(Header& allocation) noexcept {
 VKAPI_ATTR void* VKAPI_CALL HostAllocator::allocate(void* user, rstd::size_t size,
                                                     rstd::size_t alignment,
                                                     VkSystemAllocationScope) noexcept {
-    if (! size) return nullptr;
+    // Turnip can request zero bytes during queue submission and treat null as OOM.
+    // Keep the header and alignment padding so the result can still be freed.
     auto payload = Layout::from_size_align(usize(size), usize(alignment));
     if (! payload) return nullptr;
     const auto aligned_to = payload->align().max(usize(alignof(Header)));
